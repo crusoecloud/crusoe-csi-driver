@@ -47,8 +47,7 @@ var (
 func getHostInstance(ctx context.Context) (*crusoeapi.InstanceV1Alpha5, error) {
 	crusoeClient := crusoe.NewCrusoeClient(
 		viper.GetString(CrusoeAPIEndpointFlag),
-		viper.GetString(CrusoeAccessKeyFlag),
-		viper.GetString(CrusoeSecretKeyFlag),
+		crusoeAPIHTTPClient(),
 		fmt.Sprintf("%s/%s", common.PluginName, common.PluginVersion),
 	)
 
@@ -149,12 +148,11 @@ func gracefulStopWithTimeout(grpcServer *grpc.Server, timeout time.Duration) {
 func newCrusoeClientWithViperConfig() *crusoeapi.APIClient {
 	return crusoe.NewCrusoeClient(
 		viper.GetString(CrusoeAPIEndpointFlag),
-		viper.GetString(CrusoeAccessKeyFlag),
-		viper.GetString(CrusoeSecretKeyFlag),
+		crusoeAPIHTTPClient(),
 		common.GetUserAgent(),
 	)
 }
 
 func newCrusoeHTTPClientWithViperConfig() *http.Client {
-	return crusoe.NewCrusoeHTTPClient(viper.GetString(CrusoeAccessKeyFlag), viper.GetString(CrusoeSecretKeyFlag))
+	return crusoeAPIHTTPClient()
 }

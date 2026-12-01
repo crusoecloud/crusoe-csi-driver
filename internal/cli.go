@@ -59,6 +59,16 @@ const (
 	NFSTargetOverrideFlag = "nfs-target-override"
 )
 
+// Flags for the Crusoe IAM service account. All four are optional, see newCrusoeAPIHTTPClient.
+//
+//nolint:gosec // flag names, not credentials
+const (
+	CrusoeClientIDFlag     = "crusoe-client-id"
+	CrusoeClientSecretFlag = "crusoe-client-secret"
+	CrusoeTokenURLFlag     = "crusoe-token-url"
+	CrusoeAudienceFlag     = "crusoe-audience"
+)
+
 const (
 	CrusoeAPIEndpointDefault = "https://api.crusoecloud.com/v1alpha5"
 	SocketAddressDefault     = "unix:/tmp/csi.sock"

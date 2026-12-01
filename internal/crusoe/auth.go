@@ -182,23 +182,13 @@ func encodeQuery(values map[string][]string) string {
 	return buf.String()
 }
 
-// NewCrusoeClient initializes a new Crusoe API client with the given configuration.
-func NewCrusoeClient(host, key, secret, userAgent string) *crusoeapi.APIClient {
+// NewCrusoeClient initializes a new Crusoe API client that sends its requests with httpClient.
+// httpClient authenticates the requests: see NewHMACHTTPClient and NewServiceAccountHTTPClient.
+func NewCrusoeClient(host string, httpClient *http.Client, userAgent string) *crusoeapi.APIClient {
 	cfg := crusoeapi.NewConfiguration()
 	cfg.UserAgent = userAgent
 	cfg.BasePath = host
-	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = http.DefaultClient
-	}
-
-	cfg.HTTPClient.Transport = NewAuthenticatingTransport(cfg.HTTPClient.Transport, key, secret)
+	cfg.HTTPClient = httpClient
 
 	return crusoeapi.NewAPIClient(cfg)
-}
-
-func NewCrusoeHTTPClient(apiKey, secretKey string) *http.Client {
-	crusoeHTTPClient := http.Client{}
-	crusoeHTTPClient.Transport = NewAuthenticatingTransport(nil, apiKey, secretKey)
-
-	return &crusoeHTTPClient
 }
