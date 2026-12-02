@@ -72,7 +72,9 @@ func NewHMACHTTPClient(accessKey, secretKey string) *http.Client {
 }
 
 // NewServiceAccountHTTPClient returns a client that sends each request with the service account
-// token and uses the HMAC keys when the token does not work.
+// token and uses the HMAC keys when the token does not work. With an empty access key or secret
+// key there is no fallback: a token failure is returned to the caller, and a 401 or 403 answer to
+// the token is the answer of the request.
 func NewServiceAccountHTTPClient(creds ServiceAccountCredentials, accessKey, secretKey string, hooks AuthHooks,
 ) (*http.Client, error) {
 	return newServiceAccountHTTPClient(creds, accessKey, secretKey, hooks,
@@ -103,10 +105,17 @@ func newServiceAccountHTTPClient(creds ServiceAccountCredentials, accessKey, sec
 		return nil, ErrUnknownTransport
 	}
 
+	// A nil hmac means no fallback. Signing with an empty key would only add a second request
+	// that the API refuses.
+	var hmac http.RoundTripper
+	if accessKey != "" && secretKey != "" {
+		hmac = NewAuthenticatingTransport(nil, accessKey, secretKey)
+	}
+
 	return &http.Client{Transport: &serviceAccountTransport{
 		source: &pausingTokenSource{source: oauthTransport.Source, pause: retryPause, now: time.Now},
 		base:   http.DefaultTransport,
-		hmac:   NewAuthenticatingTransport(nil, accessKey, secretKey),
+		hmac:   hmac,
 		hooks:  hooks,
 	}}, nil
 }
@@ -148,7 +157,7 @@ func (s *pausingTokenSource) Token() (*oauth2.Token, error) {
 type serviceAccountTransport struct {
 	source oauth2.TokenSource
 	base   http.RoundTripper
-	hmac   http.RoundTripper
+	hmac   http.RoundTripper // nil when there are no HMAC keys: no fallback
 	hooks  AuthHooks
 }
 
@@ -156,6 +165,10 @@ func (t *serviceAccountTransport) RoundTrip(req *http.Request) (*http.Response, 
 	// Step 1: get the token. The request did not go to the REST API yet.
 	token, err := t.source.Token()
 	if err != nil {
+		if t.hmac == nil {
+			return nil, fmt.Errorf("no HMAC keys to fall back to: %w", err)
+		}
+
 		t.fallback(req, tokenFailureReason(err), err)
 
 		//nolint:wrapcheck // the error of the HMAC request is the answer of this transport
@@ -175,14 +188,8 @@ func (t *serviceAccountTransport) RoundTrip(req *http.Request) (*http.Response, 
 		return nil, err
 	}
 
-	var reason string
-
-	switch resp.StatusCode {
-	case http.StatusUnauthorized:
-		reason = ReasonUnauthorized
-	case http.StatusForbidden:
-		reason = ReasonForbidden
-	default:
+	reason, refused := tokenRefusalReason(resp.StatusCode)
+	if !refused {
 		if t.hooks.Success != nil {
 			t.hooks.Success(req)
 		}
@@ -190,14 +197,32 @@ func (t *serviceAccountTransport) RoundTrip(req *http.Request) (*http.Response, 
 		return resp, nil
 	}
 
-	if !canRetry {
+	if t.hmac == nil || !canRetry {
 		return resp, nil
 	}
 
-	// Step 3: send again with the HMAC keys.
+	return t.retryWithHMAC(req, retry, resp, reason), nil
+}
+
+// tokenRefusalReason reports whether the API refused the token, and the fallback reason.
+func tokenRefusalReason(status int) (string, bool) {
+	switch status {
+	case http.StatusUnauthorized:
+		return ReasonUnauthorized, true
+	case http.StatusForbidden:
+		return ReasonForbidden, true
+	default:
+		return "", false
+	}
+}
+
+// retryWithHMAC is step 3: send the request again with the HMAC keys. It returns the first answer
+// when the HMAC request gets no answer.
+func (t *serviceAccountTransport) retryWithHMAC(req, retry *http.Request, resp *http.Response, reason string,
+) *http.Response {
 	hmacResp, err := t.hmac.RoundTrip(retry)
 	if err != nil {
-		return resp, nil //nolint:nilerr // keep the answer that we have
+		return resp // keep the answer that we have
 	}
 
 	// A failed drain only means that the connection is not reused.
@@ -210,7 +235,7 @@ func (t *serviceAccountTransport) RoundTrip(req *http.Request) (*http.Response, 
 		t.fallback(req, reason, nil)
 	}
 
-	return hmacResp, nil
+	return hmacResp
 }
 
 func (t *serviceAccountTransport) fallback(req *http.Request, reason string, err error) {

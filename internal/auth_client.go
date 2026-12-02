@@ -1,6 +1,8 @@
 package internal
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -11,18 +13,24 @@ import (
 	"github.com/crusoecloud/crusoe-csi-driver/internal/crusoe"
 )
 
-// crusoeAPIHTTPClient returns the one HTTP client that every Crusoe API request of this process
-// uses. It is built on the first call, after the flags and the environment are read, so all
-// callers share one token and one pause after a token failure.
-//
-//nolint:gochecknoglobals // one client per process, built once
-var crusoeAPIHTTPClient = sync.OnceValue(func() *http.Client {
+// Errors for credentials that cannot authenticate any request. The driver exits at startup with
+// one of them rather than fail each Crusoe API request later.
+var (
+	errNoCredentials = errors.New("no Crusoe API credentials: set " +
+		"CRUSOE_CLIENT_ID and CRUSOE_CLIENT_SECRET (IAM service account), " +
+		"or CRUSOE_ACCESS_KEY and CRUSOE_SECRET_KEY (HMAC keys)")
+	errServiceAccountRefusedNoHMAC = errors.New("service account settings refused and no HMAC keys to fall back to")
+)
+
+// newCrusoeAPIHTTPClientFromViper returns the HTTP client for every Crusoe API request of this
+// process, from the flags and the environment.
+func newCrusoeAPIHTTPClientFromViper() (*http.Client, error) {
 	return newCrusoeAPIHTTPClient(
 		serviceAccountCredentialsFromViper(),
-		viper.GetString(CrusoeAccessKeyFlag),
-		viper.GetString(CrusoeSecretKeyFlag),
+		strings.TrimSpace(viper.GetString(CrusoeAccessKeyFlag)),
+		strings.TrimSpace(viper.GetString(CrusoeSecretKeyFlag)),
 	)
-})
+}
 
 func serviceAccountCredentialsFromViper() crusoe.ServiceAccountCredentials {
 	// A Secret value can end with a newline. Remove it, or the auth server refuses the value.
@@ -34,16 +42,29 @@ func serviceAccountCredentialsFromViper() crusoe.ServiceAccountCredentials {
 	}
 }
 
-// newCrusoeAPIHTTPClient returns the HTTP client for the Crusoe API. Without a client ID it signs
-// with the HMAC keys only. With a client ID it sends the service account token first and uses the
-// HMAC keys as a fallback. Service account settings that the client refuses (a client ID without a
-// client secret, or only one of token URL and audience) are logged as an error and the client signs
-// with the HMAC keys only: a broken Secret must not stop volume operations that the HMAC keys can do.
-func newCrusoeAPIHTTPClient(creds crusoe.ServiceAccountCredentials, accessKey, secretKey string) *http.Client {
+// newCrusoeAPIHTTPClient returns the HTTP client for the Crusoe API:
+//
+//   - No client ID: the HMAC keys only, as before service account support.
+//   - A client ID: the service account token first, and the HMAC keys as a fallback when the
+//     Secret holds them. Without HMAC keys a token failure is returned to the caller.
+//   - Service account settings that the client refuses (a client ID without a client secret, or
+//     only one of token URL and audience): logged as an error, and the HMAC keys only. A broken
+//     Secret must not stop volume operations that the HMAC keys can do.
+//
+// It returns an error when no request could be authenticated: neither usable service account
+// settings nor both HMAC keys.
+func newCrusoeAPIHTTPClient(creds crusoe.ServiceAccountCredentials, accessKey, secretKey string,
+) (*http.Client, error) {
+	hasHMAC := accessKey != "" && secretKey != ""
+
 	if creds.ClientID == "" {
+		if !hasHMAC {
+			return nil, errNoCredentials
+		}
+
 		klog.Infof("Crusoe API authentication: HMAC keys only (%s is not set)", envName(CrusoeClientIDFlag))
 
-		return crusoe.NewHMACHTTPClient(accessKey, secretKey)
+		return crusoe.NewHMACHTTPClient(accessKey, secretKey), nil
 	}
 
 	logger := &authLogger{}
@@ -53,9 +74,13 @@ func newCrusoeAPIHTTPClient(creds crusoe.ServiceAccountCredentials, accessKey, s
 		Fallback: logger.fallback,
 	})
 	if err != nil {
+		if !hasHMAC {
+			return nil, fmt.Errorf("%w: %w", errServiceAccountRefusedNoHMAC, err)
+		}
+
 		klog.Errorf("Crusoe API authentication: service account settings refused, using HMAC keys only: %v", err)
 
-		return crusoe.NewHMACHTTPClient(accessKey, secretKey)
+		return crusoe.NewHMACHTTPClient(accessKey, secretKey), nil
 	}
 
 	tokenURL := creds.TokenURL
@@ -63,10 +88,15 @@ func newCrusoeAPIHTTPClient(creds crusoe.ServiceAccountCredentials, accessKey, s
 		tokenURL = "the production default"
 	}
 
-	klog.Infof("Crusoe API authentication: service account %s first, HMAC keys as fallback (token URL: %s)",
-		creds.ClientID, tokenURL)
+	fallback := "HMAC keys as fallback"
+	if !hasHMAC {
+		fallback = "no fallback (no HMAC keys)"
+	}
 
-	return client
+	klog.Infof("Crusoe API authentication: service account %s first, %s (token URL: %s)",
+		creds.ClientID, fallback, tokenURL)
+
+	return client, nil
 }
 
 // authDebugLogLevel is the klog level of the line for each request in the pause after a token

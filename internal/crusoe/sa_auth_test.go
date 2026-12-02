@@ -661,3 +661,82 @@ func TestServiceAccountParallel(t *testing.T) {
 		t.Errorf("fallbacks=%d success=%d, want %d each", len(rec.fallbacks), rec.success, parallelCalls)
 	}
 }
+
+// buildClientNoHMAC returns a client with the service account and no HMAC keys.
+func buildClientNoHMAC(t *testing.T, h *fakeAuthServer, rec *hookRecord) *http.Client {
+	t.Helper()
+
+	tokenHTTP := h.Client()
+	tokenHTTP.Timeout = time.Second
+	creds := ServiceAccountCredentials{
+		ClientID: "cid", ClientSecret: "csecret", TokenURL: h.URL + "/oauth2/token", Audience: "aud-dev",
+	}
+
+	c, err := newServiceAccountHTTPClient(creds, "", "", rec.hooks(), tokenHTTP, TokenRetryPause)
+	if err != nil {
+		t.Fatalf("newServiceAccountHTTPClient: %v", err)
+	}
+
+	return c
+}
+
+// Without HMAC keys a token failure is the error of the request, and the API sees no request.
+func TestServiceAccountNoHMACTokenFailure(t *testing.T) {
+	t.Parallel()
+
+	h, rec := newFakeAuthServer(t), &hookRecord{}
+	h.status.Store(http.StatusUnauthorized)
+	g := newFakeAPI(t, always(http.StatusOK))
+	c := buildClientNoHMAC(t, h, rec)
+
+	for range 2 {
+		if _, err := send(t, c, g.URL+"/x"); err == nil {
+			t.Fatalf("want the token error")
+		}
+	}
+
+	if len(g.headers) != 0 {
+		t.Errorf("API got %v, want no request", g.headers)
+	}
+	if n := h.calls.Load(); n != 1 {
+		t.Errorf("auth server got %d token requests, want 1 (the second request is in the pause)", n)
+	}
+	if len(rec.fallbacks) != 0 || rec.success != 0 {
+		t.Errorf("fallbacks=%v success=%d, want no hook", rec.fallbacks, rec.success)
+	}
+}
+
+// Without HMAC keys a 401 or 403 answer to the token is the answer of the request.
+func TestServiceAccountNoHMACAPIRefusesToken(t *testing.T) {
+	t.Parallel()
+
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		h, rec := newFakeAuthServer(t), &hookRecord{}
+		g := newFakeAPI(t, tokenFirst(status, http.StatusOK))
+
+		if resp := doGet(t, buildClientNoHMAC(t, h, rec), g.URL+"/x"); resp.StatusCode != status {
+			t.Errorf("status=%d, want %d", resp.StatusCode, status)
+		}
+		if len(g.headers) != 1 || !isJWT(g.headers[0]) {
+			t.Errorf("API got %v, want one JWT request", g.headers)
+		}
+		if len(rec.fallbacks) != 0 {
+			t.Errorf("fallbacks=%v, want none", rec.fallbacks)
+		}
+	}
+}
+
+// Without HMAC keys a working token is used as usual.
+func TestServiceAccountNoHMACValidToken(t *testing.T) {
+	t.Parallel()
+
+	h, rec := newFakeAuthServer(t), &hookRecord{}
+	g := newFakeAPI(t, always(http.StatusOK))
+
+	if resp := doGet(t, buildClientNoHMAC(t, h, rec), g.URL+"/x"); resp.StatusCode != http.StatusOK {
+		t.Errorf("status=%d", resp.StatusCode)
+	}
+	if len(g.headers) != 1 || !isJWT(g.headers[0]) || rec.success != 1 {
+		t.Errorf("headers=%v success=%d, want one JWT request and one success", g.headers, rec.success)
+	}
+}

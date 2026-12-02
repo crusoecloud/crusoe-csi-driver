@@ -3,6 +3,7 @@ package internal
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -95,7 +96,10 @@ func TestNewCrusoeAPIHTTPClient(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			client := newCrusoeAPIHTTPClient(tc.creds, testAccessKey, testSecretKey)
+			client, err := newCrusoeAPIHTTPClient(tc.creds, testAccessKey, testSecretKey)
+			if err != nil {
+				t.Fatalf("newCrusoeAPIHTTPClient: %v", err)
+			}
 			if got := isHMACOnly(client); got != tc.wantHMAC {
 				t.Errorf("HMAC only = %v, want %v (transport %T)", got, tc.wantHMAC, client.Transport)
 			}
@@ -104,6 +108,44 @@ func TestNewCrusoeAPIHTTPClient(t *testing.T) {
 				if got := authorizationSent(t, client); !strings.HasPrefix(got, "Bearer 1.0:"+testAccessKey) {
 					t.Errorf("Authorization = %q, want the HMAC signature", got)
 				}
+			}
+		})
+	}
+}
+
+// Without HMAC keys the driver needs usable service account settings, or it does not start.
+func TestNewCrusoeAPIHTTPClientWithoutHMAC(t *testing.T) {
+	t.Parallel()
+
+	saOnly := crusoe.ServiceAccountCredentials{ClientID: "cid", ClientSecret: "s"}
+
+	cases := []struct {
+		wantErr   error
+		name      string
+		accessKey string
+		secretKey string
+		creds     crusoe.ServiceAccountCredentials
+	}{
+		{errNoCredentials, "no credentials at all", "", "", crusoe.ServiceAccountCredentials{}},
+		{errNoCredentials, "access key without secret key", testAccessKey, "", crusoe.ServiceAccountCredentials{}},
+		{errNoCredentials, "secret key without access key", "", testSecretKey, crusoe.ServiceAccountCredentials{}},
+		{
+			errServiceAccountRefusedNoHMAC, "client ID without secret, no HMAC keys", "", "",
+			crusoe.ServiceAccountCredentials{ClientID: "cid"},
+		},
+		{nil, "service account only", "", "", saOnly},
+		{nil, "service account and half the HMAC keys: no fallback", testAccessKey, "", saOnly},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			client, err := newCrusoeAPIHTTPClient(tc.creds, tc.accessKey, tc.secretKey)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err=%v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr == nil && (client == nil || isHMACOnly(client)) {
+				t.Errorf("transport %T, want the service account client", client.Transport)
 			}
 		})
 	}
