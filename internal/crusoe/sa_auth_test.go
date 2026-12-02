@@ -740,3 +740,100 @@ func TestServiceAccountNoHMACValidToken(t *testing.T) {
 		t.Errorf("headers=%v success=%d, want one JWT request and one success", g.headers, rec.success)
 	}
 }
+
+// refuseFirstToken answers 401 to the JWT until the client has asked h for a second token, like
+// an API that stops accepting a token before it expires. HMAC requests get 200.
+func refuseFirstToken(h *fakeAuthServer) func(string) int {
+	return func(authz string) int {
+		if isJWT(authz) && h.calls.Load() < 2 {
+			return http.StatusUnauthorized
+		}
+
+		return http.StatusOK
+	}
+}
+
+// After a 401 the cached token is dropped: the next request gets a new token and works, also
+// without HMAC keys.
+func TestServiceAccountUnauthorizedGetsNewTokenNoHMAC(t *testing.T) {
+	t.Parallel()
+
+	h, rec := newFakeAuthServer(t), &hookRecord{}
+	g := newFakeAPI(t, refuseFirstToken(h))
+	c := buildClientNoHMAC(t, h, rec)
+
+	if resp := doGet(t, c, g.URL+"/x"); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("first status=%d, want 401 (no HMAC keys to fall back to)", resp.StatusCode)
+	}
+	if resp := doGet(t, c, g.URL+"/y"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("second status=%d, want 200 with a new token", resp.StatusCode)
+	}
+
+	if n := h.calls.Load(); n != 2 {
+		t.Errorf("token requests = %d, want 2 (the 401 drops the cached token)", n)
+	}
+	if rec.success != 1 || len(rec.fallbacks) != 0 {
+		t.Errorf("success=%d fallbacks=%v, want 1 and none", rec.success, rec.fallbacks)
+	}
+}
+
+// With HMAC keys the refused request uses them, and the next request uses a new token.
+func TestServiceAccountUnauthorizedGetsNewTokenWithHMAC(t *testing.T) {
+	t.Parallel()
+
+	h, rec := newFakeAuthServer(t), &hookRecord{}
+	g := newFakeAPI(t, refuseFirstToken(h))
+	c := buildClientWithPause(t, h, rec, time.Second, TokenRetryPause)
+
+	for range 2 {
+		if resp := doGet(t, c, g.URL+"/x"); resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d, want 200", resp.StatusCode)
+		}
+	}
+
+	if n := h.calls.Load(); n != 2 {
+		t.Errorf("token requests = %d, want 2", n)
+	}
+	if len(g.headers) != 3 || !isJWT(g.headers[0]) || !isHMAC(g.headers[1]) || !isJWT(g.headers[2]) {
+		t.Errorf("API got %v, want JWT, HMAC, JWT", g.headers)
+	}
+	if want := []string{ReasonUnauthorized}; rec.success != 1 || !slices.Equal(rec.fallbacks, want) {
+		t.Errorf("success=%d fallbacks=%v, want 1 and %v", rec.success, rec.fallbacks, want)
+	}
+}
+
+// A 403 means a missing role for the route, not a bad token: the token stays.
+func TestServiceAccountForbiddenKeepsToken(t *testing.T) {
+	t.Parallel()
+
+	h, rec := newFakeAuthServer(t), &hookRecord{}
+	g := newFakeAPI(t, tokenFirst(http.StatusForbidden, http.StatusOK))
+	c := buildClientNoHMAC(t, h, rec)
+
+	for range 3 {
+		if resp := doGet(t, c, g.URL+"/x"); resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("status=%d, want 403", resp.StatusCode)
+		}
+	}
+
+	if n := h.calls.Load(); n != 1 {
+		t.Errorf("token requests = %d, want 1 (a 403 keeps the token)", n)
+	}
+}
+
+// An API that refuses every token causes at most one new token per pause, not one per request.
+func TestServiceAccountUnauthorizedNewTokenOncePerPause(t *testing.T) {
+	t.Parallel()
+
+	h, rec := newFakeAuthServer(t), &hookRecord{}
+	g := newFakeAPI(t, tokenFirst(http.StatusUnauthorized, http.StatusOK))
+	c := buildClientNoHMAC(t, h, rec)
+
+	for range 4 {
+		doGet(t, c, g.URL+"/x")
+	}
+
+	if n := h.calls.Load(); n != 2 {
+		t.Errorf("token requests = %d, want 2 (the first token and one new token in the pause)", n)
+	}
+}

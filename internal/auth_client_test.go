@@ -144,7 +144,13 @@ func TestNewCrusoeAPIHTTPClientWithoutHMAC(t *testing.T) {
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("err=%v, want %v", err, tc.wantErr)
 			}
-			if tc.wantErr == nil && (client == nil || isHMACOnly(client)) {
+			if tc.wantErr != nil {
+				return
+			}
+			if client == nil {
+				t.Fatalf("client is nil, want the service account client")
+			}
+			if isHMACOnly(client) {
 				t.Errorf("transport %T, want the service account client", client.Transport)
 			}
 		})

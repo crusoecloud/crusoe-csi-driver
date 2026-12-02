@@ -96,13 +96,25 @@ func newServiceAccountHTTPClient(creds ServiceAccountCredentials, accessKey, sec
 	// so the token request never carries an HMAC signature.
 	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, tokenHTTP)
 
-	saCfg, err := auth.NewClientSecretConfig(ctx, creds.ClientID, creds.ClientSecret, creds.TokenURL, creds.Audience)
-	if err != nil {
-		return nil, fmt.Errorf("service account config: %w", err)
+	// newSource builds a token source with an empty token cache. The sources from client-go keep
+	// the token until it expires and offer no way to drop it, so a new source is the only way to
+	// get a new token before then (see pausingTokenSource.invalidate).
+	newSource := func() (oauth2.TokenSource, error) {
+		saCfg, err := auth.NewClientSecretConfig(ctx, creds.ClientID, creds.ClientSecret, creds.TokenURL, creds.Audience)
+		if err != nil {
+			return nil, fmt.Errorf("service account config: %w", err)
+		}
+		oauthTransport, ok := saCfg.HTTPClient.Transport.(*oauth2.Transport)
+		if !ok {
+			return nil, ErrUnknownTransport
+		}
+
+		return oauthTransport.Source, nil
 	}
-	oauthTransport, ok := saCfg.HTTPClient.Transport.(*oauth2.Transport)
-	if !ok {
-		return nil, ErrUnknownTransport
+
+	source, err := newSource()
+	if err != nil {
+		return nil, err
 	}
 
 	// A nil hmac means no fallback. Signing with an empty key would only add a second request
@@ -113,7 +125,7 @@ func newServiceAccountHTTPClient(creds ServiceAccountCredentials, accessKey, sec
 	}
 
 	return &http.Client{Transport: &serviceAccountTransport{
-		source: &pausingTokenSource{source: oauthTransport.Source, pause: retryPause, now: time.Now},
+		source: &pausingTokenSource{source: source, newSource: newSource, pause: retryPause, now: time.Now},
 		base:   http.DefaultTransport,
 		hmac:   hmac,
 		hooks:  hooks,
@@ -122,13 +134,17 @@ func newServiceAccountHTTPClient(creds ServiceAccountCredentials, accessKey, sec
 
 // pausingTokenSource keeps a token failure for the time in pause. Without it, each request
 // during an auth server outage waits for its own token request, one after the other.
+//
+// It also drops the cached token when the REST API answers 401 to it (see invalidate).
 type pausingTokenSource struct {
-	source  oauth2.TokenSource
-	now     func() time.Time
-	err     error     // the last token failure, nil after a token
-	retryAt time.Time // the first time at which the source asks the auth server again
-	pause   time.Duration
-	mu      sync.Mutex
+	source    oauth2.TokenSource
+	newSource func() (oauth2.TokenSource, error) // a source with an empty cache; nil: no invalidate
+	now       func() time.Time
+	err       error     // the last token failure, nil after a token
+	retryAt   time.Time // the first time at which the source asks the auth server again
+	renewAt   time.Time // the first time at which invalidate builds a new source again
+	pause     time.Duration
+	mu        sync.Mutex
 }
 
 // Token returns the token of the source. After a failure it returns ErrTokenRetryPaused, with
@@ -152,6 +168,36 @@ func (s *pausingTokenSource) Token() (*oauth2.Token, error) {
 	s.err = nil
 
 	return token, nil
+}
+
+// invalidate drops the cached token, so that the next Token call asks the auth server for a new
+// one. The REST API answers 401 to a token that it no longer accepts before the token expires:
+// for example after a revocation or a key rotation. Without this, each request would use that
+// token until it expires, and with no HMAC keys each request would fail.
+//
+// It builds a new source at most once per pause. The 401 answers to the requests that were
+// already sent with the old token then do not drop the new token, and an API that refuses every
+// token causes at most one token request per pause.
+func (s *pausingTokenSource) invalidate() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.newSource == nil || s.now().Before(s.renewAt) {
+		return
+	}
+
+	source, err := s.newSource()
+	if err != nil {
+		// The same settings built a source at startup, so this does not happen. Keep the
+		// old source: it still works until the token expires.
+		return
+	}
+	s.source, s.renewAt = source, s.now().Add(s.pause)
+}
+
+// tokenInvalidator is a token source that can drop its cached token.
+type tokenInvalidator interface {
+	invalidate()
 }
 
 type serviceAccountTransport struct {
@@ -197,11 +243,25 @@ func (t *serviceAccountTransport) RoundTrip(req *http.Request) (*http.Response, 
 		return resp, nil
 	}
 
+	t.dropTokenAfter(resp.StatusCode)
+
 	if t.hmac == nil || !canRetry {
 		return resp, nil
 	}
 
 	return t.retryWithHMAC(req, retry, resp, reason), nil
+}
+
+// dropTokenAfter drops the cached token after a 401: the API does not accept the token at all,
+// so the next request gets a new token. A 403 means that the token is good but lacks a role
+// for this route, so the token stays.
+func (t *serviceAccountTransport) dropTokenAfter(status int) {
+	if status != http.StatusUnauthorized {
+		return
+	}
+	if inv, ok := t.source.(tokenInvalidator); ok {
+		inv.invalidate()
+	}
 }
 
 // tokenRefusalReason reports whether the API refused the token, and the fallback reason.
