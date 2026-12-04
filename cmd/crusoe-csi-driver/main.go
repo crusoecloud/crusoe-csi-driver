@@ -67,6 +67,8 @@ func setFlags() {
 	rootCmd.Flags().String(internal.SocketAddressFlag, internal.SocketAddressDefault, "CSI Socket Address")
 	rootCmd.Flags().String(internal.NFSRemotePortsFlag, internal.NFSRemotePortsDefault, "NFS Remote Ports")
 	rootCmd.Flags().String(internal.NFSHostFlag, internal.NFSHostDefault, "NFS Host")
+	rootCmd.Flags().Int(internal.MetricsPortFlag, 0,
+		"Port to serve Prometheus metrics on, on every interface. 0 disables the endpoint")
 	rootCmd.Flags().String(internal.NFSTargetOverrideFlag, "",
 		"NFS target override for every fs mount on this node, ignoring the disk API: <IP> or <startIP>-<endIP>")
 

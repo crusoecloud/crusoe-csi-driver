@@ -57,6 +57,7 @@ const (
 	NFSRemotePortsFlag    = "nfs-remote-ports"
 	NFSHostFlag           = "nfs-host"
 	NFSTargetOverrideFlag = "nfs-target-override"
+	MetricsPortFlag       = "metrics-port"
 )
 
 // Flags for the Crusoe IAM service account. All four are optional, see newCrusoeAPIHTTPClient.

@@ -8,6 +8,7 @@ import (
 
 	"github.com/crusoecloud/crusoe-csi-driver/internal/common"
 	"github.com/crusoecloud/crusoe-csi-driver/internal/controller"
+	"github.com/crusoecloud/crusoe-csi-driver/internal/crusoe"
 	"github.com/crusoecloud/crusoe-csi-driver/internal/node/fs"
 	"github.com/crusoecloud/crusoe-csi-driver/internal/node/ssd"
 
@@ -179,6 +180,9 @@ func Serve(rootCtx context.Context, rootCtxCancel context.CancelFunc, interruptC
 	if err = registerServices(srv, hostInstance); err != nil {
 		return fmt.Errorf("failed to register services: %w", err)
 	}
+
+	crusoe.ServeMetrics(viper.GetInt(MetricsPortFlag))
+
 	listener, err := listen()
 	if err != nil {
 		return err
