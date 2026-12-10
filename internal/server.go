@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 
 	"github.com/crusoecloud/crusoe-csi-driver/internal/common"
 	"github.com/crusoecloud/crusoe-csi-driver/internal/controller"
+	"github.com/crusoecloud/crusoe-csi-driver/internal/crusoe"
 	"github.com/crusoecloud/crusoe-csi-driver/internal/node/fs"
 	"github.com/crusoecloud/crusoe-csi-driver/internal/node/ssd"
 
@@ -167,6 +169,29 @@ func registerServices(grpcServer *grpc.Server, hostInstance *crusoeapi.InstanceV
 	return nil
 }
 
+// metricsPortEnvKey is the port the metrics endpoint binds. The deployment owns the number, so the
+// chart that sets the scrape annotation and the driver that binds it read the same value instead of
+// each carrying its own. Unset means no endpoint: an env var is ignored by an image that predates
+// it, which is why this is not a flag.
+const metricsPortEnvKey = "CRUSOE_METRICS_PORT"
+
+// metricsPort returns the configured port, or 0 when none is set or the value is unusable.
+func metricsPort() int {
+	raw := os.Getenv(metricsPortEnvKey)
+	if raw == "" {
+		return 0
+	}
+
+	port, err := strconv.Atoi(raw)
+	if err != nil || port <= 0 || port > 65535 {
+		klog.Warningf("%s=%q is not a usable port, metrics endpoint disabled", metricsPortEnvKey, raw)
+
+		return 0
+	}
+
+	return port
+}
+
 func Serve(rootCtx context.Context, rootCtxCancel context.CancelFunc, interruptChan <-chan os.Signal) error {
 	hostInstance, err := getHostInstance(rootCtx)
 	if err != nil {
@@ -179,6 +204,8 @@ func Serve(rootCtx context.Context, rootCtxCancel context.CancelFunc, interruptC
 	if err = registerServices(srv, hostInstance); err != nil {
 		return fmt.Errorf("failed to register services: %w", err)
 	}
+
+	crusoe.ServeMetrics(metricsPort())
 	listener, err := listen()
 	if err != nil {
 		return err
