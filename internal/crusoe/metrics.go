@@ -106,7 +106,7 @@ func serveMetrics(addr string, retryDelay time.Duration, attempts int) {
 		listener, err := net.Listen("tcp", addr)
 		if err != nil {
 			if attempt >= attempts {
-				klog.Errorf("metrics endpoint disabled, %s is still taken after %d attempts: %v",
+				klog.Errorf("metrics endpoint disabled, cannot listen on %s after %d attempts: %v",
 					addr, attempts, err)
 
 				return
