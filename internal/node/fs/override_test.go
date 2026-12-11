@@ -109,7 +109,7 @@ func TestResolveNFSTarget_OverrideSkipsDiskAndFlags(t *testing.T) {
 		NFSOverridePorts:  "172.27.1.10-172.27.1.25",
 	}
 
-	host, ports := node.ResolveNFSTargetForTest(context.Background(), "vol-1", true)
+	host, ports := node.ResolveNFSTargetForTest(context.Background(), "vol-1", true, nil)
 	if host != "172.27.1.10" || ports != "172.27.1.10-172.27.1.25" {
 		t.Errorf("override: host=%q ports=%q, want 172.27.1.10 / 172.27.1.10-172.27.1.25", host, ports)
 	}

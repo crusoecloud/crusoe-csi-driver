@@ -2,6 +2,7 @@ package fs_test
 
 import (
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -411,5 +412,40 @@ func TestPublishFilesystem_Publish_CustomMountOptions(t *testing.T) {
 		if !found {
 			t.Errorf("expected mount option '%s' not found in %v", opt, call.options)
 		}
+	}
+}
+
+// TestPublishFilesystem_Publish_NFSDiskMountOptions: the disk's mount options
+// replace the driver defaults; the driver still adds ro and remoteports.
+func TestPublishFilesystem_Publish_NFSDiskMountOptions(t *testing.T) {
+	t.Parallel()
+	mockMnt := &mockMounter{}
+
+	publisher := &fs.PublishFilesystem{
+		Mounter: &mount.SafeFormatAndMount{Interface: mockMnt},
+		Request: &csi.NodePublishVolumeRequest{
+			VolumeId:   "test-volume-id",
+			TargetPath: t.TempDir(),
+			VolumeCapability: &csi.VolumeCapability{
+				AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+			},
+		},
+		DevicePath:      "10.1.0.1:/volumes/test-volume-id",
+		NFSRemotePorts:  "10.1.0.1-10.1.0.8",
+		MountOpts:       []string{node.ReadOnlyMountOption},
+		NFSMountOptions: []string{"vers=4.1", "nconnect=8"},
+		NFSEnabled:      true,
+	}
+
+	if err := publisher.Publish(); err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+	if len(mockMnt.mountCalls) != 1 {
+		t.Fatalf("expected 1 mount call, got %d", len(mockMnt.mountCalls))
+	}
+
+	want := []string{node.ReadOnlyMountOption, "vers=4.1", "nconnect=8", "remoteports=10.1.0.1-10.1.0.8"}
+	if got := mockMnt.mountCalls[0].options; !reflect.DeepEqual(got, want) {
+		t.Errorf("mount options = %v, want %v", got, want)
 	}
 }

@@ -224,6 +224,8 @@ func (d *DefaultController) ControllerPublishVolume(ctx context.Context,
 	if attached {
 		klog.Infof("Disk %s is already attached to instance %s, skipping publish", request.GetVolumeId(), request.GetNodeId())
 
+		// No attach operation, so no NFS mount data to hand over; the node reads
+		// the disk itself.
 		return &csi.ControllerPublishVolumeResponse{}, nil
 	}
 
@@ -250,7 +252,7 @@ func (d *DefaultController) ControllerPublishVolume(ctx context.Context,
 		return nil, status.Errorf(codes.Internal, "failed to attach disk %s: %s", request.GetVolumeId(), err)
 	}
 
-	_, err = common.AwaitOperation(ctx,
+	completedOp, err := common.AwaitOperation(ctx,
 		op.Operation,
 		d.HostInstance.ProjectId,
 		d.CrusoeClient.VMOperationsApi.GetComputeVMsInstancesOperation)
@@ -264,7 +266,12 @@ func (d *DefaultController) ControllerPublishVolume(ctx context.Context,
 
 	klog.Infof("Published volume: %+v", request)
 
-	return &csi.ControllerPublishVolumeResponse{}, nil
+	// Hand the node the disk's NFS mount data from the attach result, so it can
+	// mount without reading the disk. Best effort: with nothing to hand over, the
+	// node reads the disk itself.
+	return &csi.ControllerPublishVolumeResponse{
+		PublishContext: nfsPublishContext(completedOp, request.GetVolumeId()),
+	}, nil
 }
 
 func (d *DefaultController) ControllerUnpublishVolume(ctx context.Context,

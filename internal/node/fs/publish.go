@@ -12,6 +12,7 @@ func nodePublishVolume(
 	mounter *mount.SafeFormatAndMount,
 	resizer *mount.ResizeFs,
 	mountOpts []string,
+	nfsMountOptions []string,
 	nfsEnabled bool,
 	nfsRemotePorts string,
 	nfsHost string,
@@ -36,14 +37,15 @@ func nodePublishVolume(
 		return fmt.Errorf("%w: %s", node.ErrUnsupportedVolumeCapability, request.GetVolumeCapability())
 	case request.GetVolumeCapability().GetMount() != nil:
 		return (&PublishFilesystem{
-			Mounter:        mounter,
-			Resizer:        resizer,
-			Request:        request,
-			DevicePath:     devicePath,
-			NFSRemotePorts: nfsRemotePorts,
-			NFSHost:        nfsHost,
-			MountOpts:      mountOpts,
-			NFSEnabled:     nfsEnabled,
+			Mounter:         mounter,
+			Resizer:         resizer,
+			Request:         request,
+			DevicePath:      devicePath,
+			NFSRemotePorts:  nfsRemotePorts,
+			NFSHost:         nfsHost,
+			MountOpts:       mountOpts,
+			NFSMountOptions: nfsMountOptions,
+			NFSEnabled:      nfsEnabled,
 		}).Publish()
 	default:
 		return fmt.Errorf("%w: %s", node.ErrUnexpectedVolumeCapability, request.GetVolumeCapability())

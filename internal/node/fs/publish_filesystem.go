@@ -19,7 +19,10 @@ type PublishFilesystem struct {
 	NFSRemotePorts string
 	NFSHost        string
 	MountOpts      []string
-	NFSEnabled     bool
+	// NFSMountOptions are the disk's validated NFS mount options; empty means
+	// the driver defaults.
+	NFSMountOptions []string
+	NFSEnabled      bool
 }
 
 func (p *PublishFilesystem) Publish() error {
@@ -39,7 +42,7 @@ func (p *PublishFilesystem) Publish() error {
 	case p.NFSEnabled:
 		klog.Infof("Publishing NFS volume")
 		// Append mandatory NFS mount options
-		mountOpts = append(mountOpts, getNFSMountOpts(p.NFSRemotePorts)...)
+		mountOpts = append(mountOpts, getNFSMountOpts(p.NFSMountOptions, p.NFSRemotePorts)...)
 		filesystem = nfsFilesystem
 	default:
 		klog.Infof("Publishing VirtioFS volume")

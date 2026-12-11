@@ -121,9 +121,15 @@ func (d *Node) NodePublishVolume(ctx context.Context, request *csi.NodePublishVo
 		mountOpts = append(mountOpts, node.ReadOnlyMountOption)
 	}
 
-	nfsHost, nfsRemotePorts := d.resolveNFSTarget(ctx, request.GetVolumeId(), nfsEnabled)
+	var mountInfo *common.NFSMountInfo
+	if nfsEnabled {
+		mountInfo = nfsMountInfoFromRequest(request)
+	}
 
-	err = nodePublishVolume(d.Mounter, d.Resizer, mountOpts, nfsEnabled, nfsRemotePorts, nfsHost, request)
+	nfsHost, nfsRemotePorts := d.resolveNFSTarget(ctx, request.GetVolumeId(), nfsEnabled, mountInfo)
+
+	err = nodePublishVolume(d.Mounter, d.Resizer, mountOpts, nfsMountOptionsFor(request.GetVolumeId(), mountInfo),
+		nfsEnabled, nfsRemotePorts, nfsHost, request)
 	if err != nil {
 		klog.Errorf("failed to publish volume %s: %s", request.GetVolumeId(), err.Error())
 
@@ -154,7 +160,7 @@ func (d *Node) NodePublishVolume(ctx context.Context, request *csi.NodePublishVo
 // The nfs-target-override setting beats all of the above and
 // skips the disk lookup and both flag fetches.
 func (d *Node) resolveNFSTarget(
-	ctx context.Context, volumeID string, nfsEnabled bool,
+	ctx context.Context, volumeID string, nfsEnabled bool, mountInfo *common.NFSMountInfo,
 ) (nfsHost, nfsRemotePorts string) {
 	if d.NFSOverrideHost != "" {
 		klog.Infof("Using NFS target override for volume %s: host=%s remoteports=%s",
@@ -163,7 +169,7 @@ func (d *Node) resolveNFSTarget(
 		return d.NFSOverrideHost, d.NFSOverridePorts
 	}
 
-	disk := d.fetchDiskOrNil(ctx, volumeID, nfsEnabled)
+	disk := d.diskForNFSTarget(ctx, volumeID, nfsEnabled, mountInfo)
 
 	if !d.userspaceDNSResolutionEnabled(ctx) {
 		return d.legacyResolveNFSTarget(ctx, disk)
@@ -201,6 +207,57 @@ func (d *Node) resolveNFSTarget(
 		volumeID, newHost, newRemotePorts, rawHost, rawRemotePorts)
 
 	return newHost, newRemotePorts
+}
+
+// nfsMountInfoFromRequest returns the NFS mount data the controller put in the
+// publish context, or nil when there is none (an older controller, a disk that
+// was already attached, or a disk the API returned no mount data for), in which
+// case the node reads the disk itself.
+func nfsMountInfoFromRequest(request *csi.NodePublishVolumeRequest) *common.NFSMountInfo {
+	info, found, err := common.NFSMountInfoFromPublishContext(request.GetPublishContext())
+	if !found {
+		klog.Infof("no NFS mount info in publish context for volume %s, reading the disk", request.GetVolumeId())
+
+		return nil
+	}
+
+	if err != nil {
+		klog.Warningf("volume %s: %s; using default mount options", request.GetVolumeId(), err)
+	}
+
+	klog.Infof("NFS mount info from publish context for volume %s: dns_name=%q vips=%v mount_options=%v",
+		request.GetVolumeId(), info.DNSName, info.VIPs, info.MountOptions)
+
+	return &info
+}
+
+// nfsMountOptionsFor returns the disk's mount options when they are valid, or
+// nil so the driver uses its defaults.
+func nfsMountOptionsFor(volumeID string, mountInfo *common.NFSMountInfo) []string {
+	if mountInfo == nil || mountInfo.MountOptions == nil {
+		return nil
+	}
+
+	if err := validateNFSMountOptions(mountInfo.MountOptions); err != nil {
+		klog.Warningf("ignoring mount options %v for volume %s, using defaults: %s",
+			mountInfo.MountOptions, volumeID, err)
+
+		return nil
+	}
+
+	return mountInfo.MountOptions
+}
+
+// diskForNFSTarget returns the disk data NFS target resolution reads: from the
+// publish context when the controller sent it, otherwise from the API.
+func (d *Node) diskForNFSTarget(
+	ctx context.Context, volumeID string, nfsEnabled bool, mountInfo *common.NFSMountInfo,
+) *crusoeapi.DiskV1Alpha5 {
+	if nfsEnabled && mountInfo != nil {
+		return &crusoeapi.DiskV1Alpha5{Id: volumeID, DnsName: mountInfo.DNSName, Vips: mountInfo.VIPs}
+	}
+
+	return d.fetchDiskOrNil(ctx, volumeID, nfsEnabled)
 }
 
 // fetchDiskOrNil returns the disk for volumeID, or nil if NFS is disabled, the

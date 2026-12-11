@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	crusoeapi "github.com/crusoecloud/client-go/swagger/v1alpha5"
+	"github.com/crusoecloud/crusoe-csi-driver/internal/common"
 	"github.com/crusoecloud/crusoe-csi-driver/internal/node/fs"
 )
 
@@ -61,7 +62,7 @@ func TestResolveNFSTarget_FFOffUsesLegacy(t *testing.T) {
 	var secondaryHits int32
 	node := newTestNode(flagServer(t, false, false, &secondaryHits), "some-other-location")
 
-	host, ports := node.ResolveNFSTargetForTest(context.Background(), "", false)
+	host, ports := node.ResolveNFSTargetForTest(context.Background(), "", false, nil)
 	if host != "10.0.0.2" || ports != "10.0.0.2-10.0.0.9" {
 		t.Errorf("FF-off: host=%q ports=%q, want configured 10.0.0.2 / 10.0.0.2-10.0.0.9", host, ports)
 	}
@@ -79,7 +80,7 @@ func TestResolveNFSTarget_FFOnMaterializeSuccess(t *testing.T) {
 		return []net.IP{net.ParseIP("1.2.3.4"), net.ParseIP("1.2.3.8")}, nil
 	})
 
-	host, ports := node.ResolveNFSTargetForTest(context.Background(), "", false)
+	host, ports := node.ResolveNFSTargetForTest(context.Background(), "", false, nil)
 	if host != "1.2.3.4" || ports != "1.2.3.4-1.2.3.8" {
 		t.Errorf("FF-on success: host=%q ports=%q, want 1.2.3.4 / 1.2.3.4-1.2.3.8", host, ports)
 	}
@@ -97,12 +98,65 @@ func TestResolveNFSTarget_FFOnMaterializeFailureFallsBackOnce(t *testing.T) {
 		return nil, errResolverDown
 	})
 
-	host, ports := node.ResolveNFSTargetForTest(context.Background(), "", false)
+	host, ports := node.ResolveNFSTargetForTest(context.Background(), "", false, nil)
 	if host != fs.CrusoeCloudDNSNFSHost || ports != fs.DNSRemotePorts {
 		t.Errorf("FF-on fallback: host=%q ports=%q, want legacy %q / %q",
 			host, ports, fs.CrusoeCloudDNSNFSHost, fs.DNSRemotePorts)
 	}
 	if n := atomic.LoadInt32(&secondaryHits); n != 1 {
 		t.Errorf("secondary-cluster flag fetched %d times, want exactly 1 (legacy resolved once)", n)
+	}
+}
+
+// TestResolveNFSTarget_PublishContextSkipsDiskLookup: with NFS mount info from
+// the publish context, the target comes from it and the disk is never read (the
+// test node has no API client, so a ListDisks call would panic).
+//
+//nolint:paralleltest // mutates package-level lookupIP via fs.SetLookupIP
+func TestResolveNFSTarget_PublishContextSkipsDiskLookup(t *testing.T) {
+	withStubLookupIP(t, func(_ context.Context, _, _ string) ([]net.IP, error) {
+		t.Error("unexpected DNS lookup: the target comes from VIPs")
+
+		return nil, errResolverDown
+	})
+
+	cases := []struct {
+		mountInfo   *common.NFSMountInfo
+		name        string
+		wantHost    string
+		wantPorts   string
+		ffUserspace bool
+	}{
+		{
+			name:        "FF on: VIPs first",
+			mountInfo:   &common.NFSMountInfo{DNSName: "nfs.example.com", VIPs: []string{"10.1.0.1", "10.1.0.8"}},
+			ffUserspace: true,
+			wantHost:    "10.1.0.1",
+			wantPorts:   "10.1.0.1-10.1.0.8",
+		},
+		{
+			name:      "FF off: legacy prefers the DNS name",
+			mountInfo: &common.NFSMountInfo{DNSName: "nfs.example.com", VIPs: []string{"10.1.0.1", "10.1.0.8"}},
+			wantHost:  "nfs.example.com",
+			wantPorts: fs.DNSRemotePorts,
+		},
+		{
+			name:      "FF off: VIPs only",
+			mountInfo: &common.NFSMountInfo{VIPs: []string{"10.1.0.1", "10.1.0.8"}},
+			wantHost:  "10.1.0.1",
+			wantPorts: "10.1.0.1-10.1.0.8",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var secondaryHits int32
+			node := newTestNode(flagServer(t, tc.ffUserspace, false, &secondaryHits), "some-other-location")
+
+			host, ports := node.ResolveNFSTargetForTest(context.Background(), "vol-1", true, tc.mountInfo)
+			if host != tc.wantHost || ports != tc.wantPorts {
+				t.Errorf("host=%q ports=%q, want %q / %q", host, ports, tc.wantHost, tc.wantPorts)
+			}
+		})
 	}
 }

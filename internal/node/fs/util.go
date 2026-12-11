@@ -1,6 +1,7 @@
 package fs
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -16,12 +17,29 @@ const (
 	virtioFilesystem = "virtiofs"
 )
 
-func getNFSMountOpts(nfsRemotePorts string) []string {
-	opts := []string{
+var (
+	errNoNFSMountOptions         = errors.New("mount options are empty")
+	errMalformedNFSMountOption   = errors.New("mount option is empty or contains a comma or whitespace")
+	errDriverOwnedNFSMountOption = errors.New("mount option is set by the driver")
+)
+
+// defaultNFSMountOptions are used when the disk has no valid mount options from
+// its storage cluster.
+func defaultNFSMountOptions() []string {
+	return []string{
 		"vers=3",
 		"nconnect=16",
 		"spread_reads",
 		"spread_writes",
+	}
+}
+
+// getNFSMountOpts returns the NFS options for mount(2): the disk's options
+// (already validated), or the defaults when it has none, then remoteports.
+func getNFSMountOpts(diskOptions []string, nfsRemotePorts string) []string {
+	opts := defaultNFSMountOptions()
+	if len(diskOptions) > 0 {
+		opts = append([]string(nil), diskOptions...)
 	}
 
 	// Only add remoteports if specified
@@ -30,6 +48,30 @@ func getNFSMountOpts(nfsRemotePorts string) []string {
 	}
 
 	return opts
+}
+
+// validateNFSMountOptions checks a disk's mount options before they replace the
+// defaults. Each option must be a single "key" or "key=value" with no commas or
+// whitespace, so it cannot smuggle in extra options, and must not be one the
+// driver sets itself (remoteports, ro, rw).
+func validateNFSMountOptions(opts []string) error {
+	if len(opts) == 0 {
+		return errNoNFSMountOptions
+	}
+
+	for _, opt := range opts {
+		if opt == "" || strings.ContainsAny(opt, ", \t\n\r") {
+			return fmt.Errorf("%w: %q", errMalformedNFSMountOption, opt)
+		}
+
+		key, _, _ := strings.Cut(opt, "=")
+		switch strings.ToLower(key) {
+		case "remoteports", "ro", "rw":
+			return fmt.Errorf("%w: %q", errDriverOwnedNFSMountOption, opt)
+		}
+	}
+
+	return nil
 }
 
 func supportsFS(instance *crusoeapi.InstanceV1Alpha5) bool {

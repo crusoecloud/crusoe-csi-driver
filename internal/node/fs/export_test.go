@@ -9,6 +9,8 @@ package fs
 import (
 	"context"
 	"net"
+
+	"github.com/crusoecloud/crusoe-csi-driver/internal/common"
 )
 
 // MaterializeNFSTarget is a test-only exported handle for materializeNFSTarget.
@@ -48,7 +50,7 @@ const (
 // ResolveNFSTargetForTest exposes the unexported resolveNFSTarget method so the
 // fs_test package can exercise the FF-off / FF-on / fallback branching.
 func (d *Node) ResolveNFSTargetForTest(
-	ctx context.Context, volumeID string, nfsEnabled bool,
+	ctx context.Context, volumeID string, nfsEnabled bool, mountInfo *common.NFSMountInfo,
 ) (host, remotePorts string) {
-	return d.resolveNFSTarget(ctx, volumeID, nfsEnabled)
+	return d.resolveNFSTarget(ctx, volumeID, nfsEnabled, mountInfo)
 }
