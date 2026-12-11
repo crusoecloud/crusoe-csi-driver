@@ -70,8 +70,9 @@ func newCrusoeAPIHTTPClient(creds crusoe.ServiceAccountCredentials, accessKey, s
 	logger := &authLogger{}
 
 	client, err := crusoe.NewServiceAccountHTTPClient(creds, accessKey, secretKey, crusoe.AuthHooks{
-		Success:  logger.success,
-		Fallback: logger.fallback,
+		Success:    logger.success,
+		Fallback:   logger.fallback,
+		TokenError: logger.tokenError,
 	})
 	if err != nil {
 		if !hasHMAC {
@@ -150,6 +151,27 @@ func (l *authLogger) fallback(req *http.Request, reason string, err error) {
 			klog.Warningf("Crusoe API authentication: no service account token (%s), using the HMAC keys "+
 				"and asking again after %s: %v", reason, crusoe.TokenRetryPause, err)
 		}
+	}
+
+	l.mode = reason
+}
+
+// tokenError logs a request that failed with no token and no fallback: the auth server gave no
+// usable answer, or there are no HMAC keys. Once per outage, like the fallback lines.
+func (l *authLogger) tokenError(req *http.Request, reason string, err error) {
+	if reason == crusoe.ReasonTokenRetryPaused {
+		klog.V(authDebugLogLevel).Infof("Crusoe API authentication: %s %s failed, in the pause after a token failure",
+			req.Method, req.URL.Path)
+
+		return
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.mode != reason {
+		klog.Warningf("Crusoe API authentication: no service account token (%s), requests fail until the auth "+
+			"server answers; asking again after %s: %v", reason, crusoe.TokenRetryPause, err)
 	}
 
 	l.mode = reason

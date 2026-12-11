@@ -141,10 +141,11 @@ func tokenFirst(tokenStatus, hmacStatus int) func(string) int {
 }
 
 type hookRecord struct {
-	fallbacks []string
-	errs      []error
-	mu        sync.Mutex
-	success   int
+	fallbacks   []string
+	errs        []error
+	tokenErrors []string
+	mu          sync.Mutex
+	success     int
 }
 
 func (r *hookRecord) hooks() AuthHooks {
@@ -158,6 +159,11 @@ func (r *hookRecord) hooks() AuthHooks {
 			r.mu.Lock()
 			r.fallbacks = append(r.fallbacks, reason)
 			r.errs = append(r.errs, err)
+			r.mu.Unlock()
+		},
+		TokenError: func(_ *http.Request, reason string, _ error) {
+			r.mu.Lock()
+			r.tokenErrors = append(r.tokenErrors, reason)
 			r.mu.Unlock()
 		},
 	}
@@ -306,16 +312,23 @@ func TestServiceAccountAuthServerRefuses(t *testing.T) {
 	}
 }
 
-// checkOneUnreachable checks that one request went out with the HMAC keys, for an auth server
-// that gave no usable answer.
-func checkOneUnreachable(t *testing.T, g *fakeAPI, rec *hookRecord) {
+// checkUnreachableNoFallback sends one request through an auth server that gives no usable
+// answer, and checks that the request fails with no HMAC fallback. An auth server outage must
+// not move the requests to the HMAC keys.
+func checkUnreachableNoFallback(t *testing.T, c *http.Client, g *fakeAPI, rec *hookRecord) {
 	t.Helper()
 
-	if len(rec.fallbacks) != 1 || rec.fallbacks[0] != ReasonTokenServiceUnreachable {
-		t.Errorf("fallbacks=%v, want one %s", rec.fallbacks, ReasonTokenServiceUnreachable)
+	if _, err := send(t, c, g.URL+"/x"); err == nil {
+		t.Errorf("want the token error")
 	}
-	if len(g.headers) != 1 || !isHMAC(g.headers[0]) {
-		t.Errorf("API got %v, want one HMAC request", g.headers)
+	if len(rec.fallbacks) != 0 {
+		t.Errorf("fallbacks=%v, want none", rec.fallbacks)
+	}
+	if !slices.Equal(rec.tokenErrors, []string{ReasonTokenServiceUnreachable}) {
+		t.Errorf("token errors=%v, want one %s", rec.tokenErrors, ReasonTokenServiceUnreachable)
+	}
+	if len(g.headers) != 0 {
+		t.Errorf("API got %v, want no request", g.headers)
 	}
 }
 
@@ -325,8 +338,7 @@ func TestServiceAccountAuthServerError(t *testing.T) {
 	h, rec := newFakeAuthServer(t), &hookRecord{}
 	h.status.Store(http.StatusInternalServerError)
 	g := newFakeAPI(t, always(http.StatusOK))
-	doGet(t, buildClient(t, h, rec, time.Second), g.URL+"/x")
-	checkOneUnreachable(t, g, rec)
+	checkUnreachableNoFallback(t, buildClient(t, h, rec, time.Second), g, rec)
 }
 
 func TestServiceAccountAuthServerSlow(t *testing.T) {
@@ -338,12 +350,11 @@ func TestServiceAccountAuthServerSlow(t *testing.T) {
 	c := buildClient(t, h, rec, shortLimit)
 
 	start := time.Now()
-	doGet(t, c, g.URL+"/x")
+	checkUnreachableNoFallback(t, c, g, rec)
 
 	if d := time.Since(start); d > oneLimitBudget {
 		t.Errorf("the request took %v, the limit is %v", d, shortLimit)
 	}
-	checkOneUnreachable(t, g, rec)
 }
 
 func TestServiceAccountAuthServerDown(t *testing.T) {
@@ -353,8 +364,7 @@ func TestServiceAccountAuthServerDown(t *testing.T) {
 	g := newFakeAPI(t, always(http.StatusOK))
 	c := buildClient(t, h, rec, time.Second)
 	h.Close()
-	doGet(t, c, g.URL+"/x")
-	checkOneUnreachable(t, g, rec)
+	checkUnreachableNoFallback(t, c, g, rec)
 }
 
 func TestServiceAccountAuthServerComesBack(t *testing.T) {
@@ -365,15 +375,17 @@ func TestServiceAccountAuthServerComesBack(t *testing.T) {
 	g := newFakeAPI(t, always(http.StatusOK))
 	c := buildClient(t, h, rec, time.Second)
 
-	doGet(t, c, g.URL+"/x")
+	if _, err := send(t, c, g.URL+"/x"); err == nil {
+		t.Errorf("want the token error while the auth server answers 503")
+	}
 	h.status.Store(http.StatusOK)
 	doGet(t, c, g.URL+"/x")
 
-	if !isHMAC(g.headers[0]) || !isJWT(g.headers[1]) {
-		t.Errorf("headers=%v, want HMAC then JWT", g.headers)
+	if len(g.headers) != 1 || !isJWT(g.headers[0]) {
+		t.Errorf("headers=%v, want one JWT request", g.headers)
 	}
-	if rec.success != 1 || len(rec.fallbacks) != 1 {
-		t.Errorf("success=%d fallbacks=%v", rec.success, rec.fallbacks)
+	if rec.success != 1 || len(rec.fallbacks) != 0 || len(rec.tokenErrors) != 1 {
+		t.Errorf("success=%d fallbacks=%v token errors=%v", rec.success, rec.fallbacks, rec.tokenErrors)
 	}
 }
 
@@ -558,17 +570,14 @@ func TestServiceAccountPauseParallelRequests(t *testing.T) {
 		t.Errorf("auth server got %d token requests, want 1", n)
 	}
 
-	got := countReasons(rec.fallbacks)
-	if len(rec.fallbacks) != parallelCalls || got[ReasonTokenServiceUnreachable] != 1 ||
+	got := countReasons(rec.tokenErrors)
+	if len(rec.tokenErrors) != parallelCalls || got[ReasonTokenServiceUnreachable] != 1 ||
 		got[ReasonTokenRetryPaused] != parallelCalls-1 {
 
-		t.Errorf("fallbacks=%v, want 1 unreachable and the rest paused", got)
+		t.Errorf("token errors=%v, want 1 unreachable and the rest paused", got)
 	}
-
-	for _, authz := range g.headers {
-		if !isHMAC(authz) {
-			t.Errorf("API got %q, want HMAC", authz)
-		}
+	if len(rec.fallbacks) != 0 || len(g.headers) != 0 {
+		t.Errorf("fallbacks=%v API got %v, want no fallback and no request", rec.fallbacks, g.headers)
 	}
 }
 
@@ -620,9 +629,9 @@ func TestServiceAccountPauseEnds(t *testing.T) {
 	var clock atomic.Int64 // nanoseconds that the test adds to the time
 	source.now = func() time.Time { return time.Now().Add(time.Duration(clock.Load())) }
 
-	doGet(t, c, g.URL+"/x") // the token request fails, the pause starts
+	_, _ = send(t, c, g.URL+"/x") //nolint:errcheck // the token request fails, the pause starts
 	h.status.Store(http.StatusOK)
-	doGet(t, c, g.URL+"/y") // in the pause: no token request
+	_, _ = send(t, c, g.URL+"/y") //nolint:errcheck // in the pause: no token request
 
 	if n := h.calls.Load(); n != 1 {
 		t.Errorf("auth server got %d token requests in the pause, want 1", n)
@@ -634,13 +643,14 @@ func TestServiceAccountPauseEnds(t *testing.T) {
 	if n := h.calls.Load(); n != 2 {
 		t.Errorf("auth server got %d token requests after the pause, want 2", n)
 	}
-	if !isHMAC(g.headers[0]) || !isHMAC(g.headers[1]) || !isJWT(g.headers[2]) {
-		t.Errorf("headers=%v, want HMAC, HMAC, JWT", g.headers)
+	if len(g.headers) != 1 || !isJWT(g.headers[0]) {
+		t.Errorf("headers=%v, want one JWT request", g.headers)
 	}
 
 	want := []string{ReasonTokenServiceUnreachable, ReasonTokenRetryPaused}
-	if rec.success != 1 || !slices.Equal(rec.fallbacks, want) {
-		t.Errorf("success=%d fallbacks=%v, want 1 and %v", rec.success, rec.fallbacks, want)
+	if rec.success != 1 || len(rec.fallbacks) != 0 || !slices.Equal(rec.tokenErrors, want) {
+		t.Errorf("success=%d fallbacks=%v token errors=%v, want 1, none and %v",
+			rec.success, rec.fallbacks, rec.tokenErrors, want)
 	}
 }
 
@@ -657,8 +667,9 @@ func TestServiceAccountParallel(t *testing.T) {
 	h.status.Store(http.StatusOK)
 	sendParallel(t, c, g.URL+"/x")
 
-	if len(rec.fallbacks) != parallelCalls || rec.success != parallelCalls {
-		t.Errorf("fallbacks=%d success=%d, want %d each", len(rec.fallbacks), rec.success, parallelCalls)
+	if len(rec.tokenErrors) != parallelCalls || rec.success != parallelCalls || len(rec.fallbacks) != 0 {
+		t.Errorf("token errors=%d success=%d fallbacks=%d, want %d, %d and 0",
+			len(rec.tokenErrors), rec.success, len(rec.fallbacks), parallelCalls, parallelCalls)
 	}
 }
 
@@ -702,7 +713,10 @@ func TestServiceAccountNoHMACTokenFailure(t *testing.T) {
 		t.Errorf("auth server got %d token requests, want 1 (the second request is in the pause)", n)
 	}
 	if len(rec.fallbacks) != 0 || rec.success != 0 {
-		t.Errorf("fallbacks=%v success=%d, want no hook", rec.fallbacks, rec.success)
+		t.Errorf("fallbacks=%v success=%d, want none", rec.fallbacks, rec.success)
+	}
+	if want := []string{ReasonTokenRejected, ReasonTokenRetryPaused}; !slices.Equal(rec.tokenErrors, want) {
+		t.Errorf("token errors=%v, want %v", rec.tokenErrors, want)
 	}
 }
 

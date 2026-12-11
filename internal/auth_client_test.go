@@ -45,6 +45,28 @@ func authorizationSent(t *testing.T, client *http.Client) string {
 	return got
 }
 
+// requestError sends one GET to a test API through client and returns the error of the client.
+func requestError(t *testing.T, client *http.Client) error {
+	t.Helper()
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(api.Close)
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, api.URL+"/x", http.NoBody)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err //nolint:wrapcheck // the test checks the error of the client itself
+	}
+	_ = resp.Body.Close()
+
+	return nil
+}
+
 func isHMACOnly(client *http.Client) bool {
 	_, ok := client.Transport.(crusoe.AuthenticatingTransport)
 
@@ -103,10 +125,16 @@ func TestNewCrusoeAPIHTTPClient(t *testing.T) {
 			if got := isHMACOnly(client); got != tc.wantHMAC {
 				t.Errorf("HMAC only = %v, want %v (transport %T)", got, tc.wantHMAC, client.Transport)
 			}
-			if tc.creds.TokenURL == closedTokenURL || tc.wantHMAC {
-				// Either way the request must reach the API signed with the HMAC keys.
+			switch {
+			case tc.wantHMAC:
 				if got := authorizationSent(t, client); !strings.HasPrefix(got, "Bearer 1.0:"+testAccessKey) {
 					t.Errorf("Authorization = %q, want the HMAC signature", got)
+				}
+			case tc.creds.TokenURL == closedTokenURL:
+				// An auth server that does not answer is an outage, not a reason to use the HMAC
+				// keys: the request fails and never reaches the API.
+				if err := requestError(t, client); err == nil {
+					t.Errorf("want the token error, the auth server is down")
 				}
 			}
 		})

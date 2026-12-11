@@ -17,16 +17,20 @@ import (
 // The service account client follows the design of the Crusoe Slurm operator
 // (internal/platform/crusoeauth) and the load balancer controller: send each request with the
 // service account token first, and send it again with the HMAC keys only when the token does
-// not work.
+// not work. Fall back only when the credentials or the token are refused. An auth server
+// outage (network error, timeout, 5xx) is returned to the caller: otherwise an outage would
+// silently move every client back to the HMAC keys.
 
 // TokenTimeout is the limit for one token request to the auth server.
 const TokenTimeout = 5 * time.Second
 
 // TokenRetryPause is the time after a token failure in which the client does not ask the auth
-// server again. In this time each request uses the HMAC keys immediately.
+// server again. In this time each request fails at once, or uses the HMAC keys at once when
+// the auth server refused the credentials.
 const TokenRetryPause = 30 * time.Second
 
-// Reasons for a fallback to the HMAC keys.
+// Reasons for a fallback to the HMAC keys (AuthHooks.Fallback) or for a request that failed
+// with no token (AuthHooks.TokenError).
 const (
 	ReasonTokenRejected           = "token_rejected"
 	ReasonTokenServiceUnreachable = "token_service_unreachable"
@@ -64,6 +68,10 @@ type AuthHooks struct {
 	Success func(req *http.Request)
 	// Fallback runs when the HMAC keys gave the answer. err is the token error, or nil.
 	Fallback func(req *http.Request, reason string, err error)
+	// TokenError runs when the request fails because there is no token and no fallback: the
+	// auth server gave no usable answer (an outage is not a reason to use the HMAC keys), or
+	// there are no HMAC keys.
+	TokenError func(req *http.Request, reason string, err error)
 }
 
 // NewHMACHTTPClient returns a client that signs each request with the HMAC keys.
@@ -211,11 +219,23 @@ func (t *serviceAccountTransport) RoundTrip(req *http.Request) (*http.Response, 
 	// Step 1: get the token. The request did not go to the REST API yet.
 	token, err := t.source.Token()
 	if err != nil {
+		reason := tokenFailureReason(err)
+
 		if t.hmac == nil {
+			t.tokenError(req, reason, err)
+
 			return nil, fmt.Errorf("no HMAC keys to fall back to: %w", err)
 		}
 
-		t.fallback(req, tokenFailureReason(err), err)
+		if !isTokenRejected(err) {
+			// The auth server gave no usable answer. Retrying with the same credentials can
+			// fix that, so this is an outage to report, not a reason to use the HMAC keys.
+			t.tokenError(req, reason, err)
+
+			return nil, fmt.Errorf("no fallback to the HMAC keys for an auth server failure: %w", err)
+		}
+
+		t.fallback(req, reason, err)
 
 		//nolint:wrapcheck // the error of the HMAC request is the answer of this transport
 		return t.hmac.RoundTrip(req.Clone(req.Context()))
@@ -304,21 +324,41 @@ func (t *serviceAccountTransport) fallback(req *http.Request, reason string, err
 	}
 }
 
+func (t *serviceAccountTransport) tokenError(req *http.Request, reason string, err error) {
+	if t.hooks.TokenError != nil {
+		t.hooks.TokenError(req, reason, err)
+	}
+}
+
 // tokenFailureReason tells a refusal of the credentials from every other token failure.
 func tokenFailureReason(err error) string {
 	if errors.Is(err, ErrTokenRetryPaused) {
 		return ReasonTokenRetryPaused
 	}
 
-	var retrieveErr *oauth2.RetrieveError
-	if errors.As(err, &retrieveErr) && retrieveErr.Response != nil {
-		switch retrieveErr.Response.StatusCode {
-		case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
-			return ReasonTokenRejected
-		}
+	if isTokenRejected(err) {
+		return ReasonTokenRejected
 	}
 
 	return ReasonTokenServiceUnreachable
+}
+
+// isTokenRejected reports whether the auth server refused the client credentials (400, 401 or
+// 403 to the token request), as opposed to the token request failing for a reason that a retry
+// with the same credentials could fix (network error, timeout, 5xx). In the pause after a token
+// failure it reports on the failure that started the pause, which ErrTokenRetryPaused wraps.
+func isTokenRejected(err error) bool {
+	var retrieveErr *oauth2.RetrieveError
+	if !errors.As(err, &retrieveErr) || retrieveErr.Response == nil {
+		return false
+	}
+
+	switch retrieveErr.Response.StatusCode {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
+		return true
+	default:
+		return false
+	}
 }
 
 // cloneForRetry returns a copy of req that can go out after req itself. It reports false
