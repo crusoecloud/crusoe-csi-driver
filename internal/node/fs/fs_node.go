@@ -166,7 +166,12 @@ func (d *Node) NodePublishVolume(ctx context.Context, request *csi.NodePublishVo
 	if err != nil {
 		klog.Errorf("failed to publish volume %s: %s", request.GetVolumeId(), err.Error())
 
-		return nil, status.Errorf(codes.Internal, "failed to publish volume %s: %s", request.GetVolumeId(), err.Error())
+		code := codes.Internal
+		if errors.Is(err, errTargetPathInUse) {
+			code = codes.AlreadyExists
+		}
+
+		return nil, status.Errorf(code, "failed to publish volume %s: %s", request.GetVolumeId(), err.Error())
 	}
 
 	klog.Infof("Successfully published volume: %s", request.GetVolumeId())
@@ -257,6 +262,14 @@ func (d *Node) planNFSMount(
 ) nfsMount {
 	host, remotePorts := d.resolveNFSTarget(ctx, volumeID, nfsEnabled, mountInfo)
 
+	// TODO(CRUSOE-65597): consume the mount options from the ListDisks API too.
+	// Once client-go!272 (DiskV1Alpha5.MountSpec) is released and bumped, a mount
+	// with no publish context data should take the options from the same
+	// ListDisks response as the address. The retry in
+	// retryPublishWithoutPublishContext also plans with a nil mountInfo and must
+	// keep using the defaults. Its gate in NodePublishVolume (mountInfo != nil)
+	// must then also cover a first try that used the API's options, so a bad
+	// option set from ListDisks still falls back to the defaults.
 	return nfsMount{host: host, remotePorts: remotePorts, options: getValidMountOptions(volumeID, mountInfo)}
 }
 
