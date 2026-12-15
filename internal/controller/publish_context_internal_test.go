@@ -1,10 +1,16 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	crusoeapi "github.com/crusoecloud/client-go/swagger/v1alpha5"
 
 	"github.com/crusoecloud/crusoe-csi-driver/internal/common"
@@ -80,6 +86,115 @@ func TestNFSPublishContext(t *testing.T) {
 			got := nfsPublishContext(tt.op, "vol-1")
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("nfsPublishContext() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// controllerAPIServer answers ListInstances with a VM that has attachedDiskIDs
+// and the attach call with a succeeded operation whose result is attachResult.
+// It counts attach calls.
+func controllerAPIServer(
+	t *testing.T, attachedDiskIDs []string, attachResult string, attachHits *int32,
+) *httptest.Server {
+	t.Helper()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var body interface{}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/attach-disks"):
+			atomic.AddInt32(attachHits, 1)
+			var result interface{}
+			if err := json.Unmarshal([]byte(attachResult), &result); err != nil {
+				t.Errorf("bad test JSON: %v", err)
+			}
+			body = map[string]interface{}{"operation": map[string]interface{}{
+				"operation_id": "op-1", "state": "SUCCEEDED", "result": result,
+			}}
+		case strings.HasSuffix(r.URL.Path, "/compute/vms/instances"):
+			disks := make([]map[string]string, 0, len(attachedDiskIDs))
+			for _, id := range attachedDiskIDs {
+				disks = append(disks, map[string]string{"id": id})
+			}
+			body = map[string]interface{}{"items": []interface{}{map[string]interface{}{"id": "vm-1", "disks": disks}}}
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+
+			return
+		}
+		if err := json.NewEncoder(w).Encode(body); err != nil {
+			t.Errorf("encode response: %v", err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	return srv
+}
+
+func TestControllerPublishVolumePublishContext(t *testing.T) {
+	t.Parallel()
+
+	attachResult := `{"id":"vm-1","disks":[{"id":"vol-1","dns_name":"nfs.example.com",
+		"vips":["10.0.0.1","10.0.0.8"],"mount_spec":{"options":["vers=3","nconnect=8"]}}]}`
+
+	tests := []struct {
+		want            map[string]string
+		name            string
+		attachedDiskIDs []string
+		wantAttachHits  int32
+	}{
+		{
+			name: "attach returns the NFS mount data",
+			want: map[string]string{
+				common.PublishContextNFSDNSNameKey:      "nfs.example.com",
+				common.PublishContextNFSVIPsKey:         "10.0.0.1,10.0.0.8",
+				common.PublishContextNFSMountOptionsKey: `["vers=3","nconnect=8"]`,
+			},
+			wantAttachHits: 1,
+		},
+		{
+			name:            "already attached: no attach call, empty publish context",
+			attachedDiskIDs: []string{"vol-1"},
+			want:            nil,
+			wantAttachHits:  0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var attachHits int32
+			srv := controllerAPIServer(t, tt.attachedDiskIDs, attachResult, &attachHits)
+			cfg := crusoeapi.NewConfiguration()
+			cfg.BasePath = srv.URL
+			cfg.HTTPClient = srv.Client()
+			controller := &DefaultController{
+				CrusoeClient: crusoeapi.NewAPIClient(cfg),
+				HostInstance: &crusoeapi.InstanceV1Alpha5{ProjectId: "proj-1"},
+				DiskType:     common.DiskTypeFS,
+			}
+
+			resp, err := controller.ControllerPublishVolume(context.Background(), &csi.ControllerPublishVolumeRequest{
+				VolumeId: "vol-1",
+				NodeId:   "vm-1",
+				VolumeCapability: &csi.VolumeCapability{
+					AccessMode: &csi.VolumeCapability_AccessMode{
+						Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER,
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("ControllerPublishVolume: %v", err)
+			}
+			got := resp.GetPublishContext()
+			if (len(got) != 0 || len(tt.want) != 0) && !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("publish context = %v, want %v", got, tt.want)
+			}
+			if n := atomic.LoadInt32(&attachHits); n != tt.wantAttachHits {
+				t.Errorf("attach calls = %d, want %d", n, tt.wantAttachHits)
 			}
 		})
 	}

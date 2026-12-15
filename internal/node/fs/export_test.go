@@ -9,6 +9,7 @@ package fs
 import (
 	"context"
 	"net"
+	"time"
 
 	"github.com/crusoecloud/crusoe-csi-driver/internal/common"
 )
@@ -54,3 +55,12 @@ func (d *Node) ResolveNFSTargetForTest(
 ) (host, remotePorts string) {
 	return d.resolveNFSTarget(ctx, volumeID, nfsEnabled, mountInfo)
 }
+
+// SetNowForTest replaces the node's clock, for tests of the failed publish
+// context TTL.
+func (d *Node) SetNowForTest(now func() time.Time) {
+	d.now = now
+}
+
+// FailedPublishContextTTL re-exports how long a failed publish context is skipped.
+const FailedPublishContextTTL = failedPublishContextTTL

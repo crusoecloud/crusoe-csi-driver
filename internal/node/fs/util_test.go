@@ -117,7 +117,7 @@ func TestGetNFSMountOpts(t *testing.T) {
 	}
 }
 
-func TestNFSMountOptionsFor(t *testing.T) {
+func TestGetValidMountOptions(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
@@ -143,21 +143,21 @@ func TestNFSMountOptionsFor(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := nfsMountOptionsFor("vol-1", tc.mountInfo); !reflect.DeepEqual(got, tc.want) {
-				t.Errorf("nfsMountOptionsFor() = %v, want %v", got, tc.want)
+			if got := getValidMountOptions("vol-1", tc.mountInfo); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("getValidMountOptions() = %v, want %v", got, tc.want)
 			}
 		})
 	}
 }
 
-func TestNFSMountInfoFromRequest(t *testing.T) {
+func TestParsePublishContextMountInfo(t *testing.T) {
 	t.Parallel()
 
-	if got := nfsMountInfoFromRequest(&csi.NodePublishVolumeRequest{VolumeId: "vol-1"}); got != nil {
+	if got := parsePublishContextMountInfo(&csi.NodePublishVolumeRequest{VolumeId: "vol-1"}); got != nil {
 		t.Errorf("empty publish context: got %+v, want nil", got)
 	}
 
-	got := nfsMountInfoFromRequest(&csi.NodePublishVolumeRequest{
+	got := parsePublishContextMountInfo(&csi.NodePublishVolumeRequest{
 		VolumeId: "vol-1",
 		PublishContext: map[string]string{
 			common.PublishContextNFSVIPsKey:         "10.0.0.1,10.0.0.8",

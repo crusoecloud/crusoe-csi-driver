@@ -160,3 +160,45 @@ func TestResolveNFSTarget_PublishContextSkipsDiskLookup(t *testing.T) {
 		})
 	}
 }
+
+// TestResolveNFSTarget_PublishContextOptionsOnlyReadsDisk: a publish context
+// with mount options but no DNS name or VIPs carries no target, so the node
+// still reads the disk for its target instead of falling to the defaults.
+//
+//nolint:paralleltest // mutates package-level lookupIP via fs.SetLookupIP
+func TestResolveNFSTarget_PublishContextOptionsOnlyReadsDisk(t *testing.T) {
+	withStubLookupIP(t, func(_ context.Context, _, _ string) ([]net.IP, error) {
+		t.Error("unexpected DNS lookup: the target comes from the disk's VIPs")
+
+		return nil, errResolverDown
+	})
+
+	var listDisksHits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var body interface{} = map[string]bool{"enabled": false}
+		if strings.HasSuffix(r.URL.Path, "/storage/disks") {
+			atomic.AddInt32(&listDisksHits, 1)
+			body = map[string][]crusoeapi.DiskV1Alpha5{"items": {{Id: "vol-1", Vips: []string{"10.1.0.1", "10.1.0.8"}}}}
+		}
+		if err := json.NewEncoder(w).Encode(body); err != nil {
+			t.Errorf("encode response: %v", err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	node := newTestNode(srv, "some-other-location")
+	cfg := crusoeapi.NewConfiguration()
+	cfg.BasePath = srv.URL
+	cfg.HTTPClient = srv.Client()
+	node.CrusoeClient = crusoeapi.NewAPIClient(cfg)
+
+	host, ports := node.ResolveNFSTargetForTest(context.Background(), "vol-1", true,
+		&common.NFSMountInfo{MountOptions: []string{"vers=3"}})
+	if host != "10.1.0.1" || ports != "10.1.0.1-10.1.0.8" {
+		t.Errorf("host=%q ports=%q, want the disk's VIPs 10.1.0.1 / 10.1.0.1-10.1.0.8", host, ports)
+	}
+	if n := atomic.LoadInt32(&listDisksHits); n != 1 {
+		t.Errorf("ListDisks called %d times, want 1", n)
+	}
+}
