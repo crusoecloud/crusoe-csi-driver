@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 
 	"github.com/crusoecloud/crusoe-csi-driver/internal/common"
@@ -47,11 +48,11 @@ func registerIdentity(grpcServer *grpc.Server, serveController bool) {
 	})
 }
 
-func registerController(grpcServer *grpc.Server, hostInstance *crusoeapi.InstanceV1Alpha5) {
+func registerController(grpcServer *grpc.Server, hostInstance *crusoeapi.InstanceV1Alpha5, apiHTTPClient *http.Client) {
 	capabilities := common.BaseControllerCapabilities
 
 	csi.RegisterControllerServer(grpcServer, &controller.DefaultController{
-		CrusoeClient:  newCrusoeClientWithViperConfig(),
+		CrusoeClient:  newCrusoeClient(apiHTTPClient),
 		HostInstance:  hostInstance,
 		Capabilities:  capabilities,
 		DiskType:      common.PluginDiskType,
@@ -75,7 +76,7 @@ func nodeVolumeLimit(diskType common.DiskType) int64 {
 	}
 }
 
-func registerNode(grpcServer *grpc.Server, hostInstance *crusoeapi.InstanceV1Alpha5) error {
+func registerNode(grpcServer *grpc.Server, hostInstance *crusoeapi.InstanceV1Alpha5, apiHTTPClient *http.Client) error {
 	// TODO: Add NodeExpandVolume capability once SSD online expansion is supported upstream
 	capabilities := common.BaseNodeCapabilities
 	maxVolumesPerNode := nodeVolumeLimit(common.PluginDiskType)
@@ -84,8 +85,8 @@ func registerNode(grpcServer *grpc.Server, hostInstance *crusoeapi.InstanceV1Alp
 	switch common.PluginDiskType {
 	case common.DiskTypeSSD:
 		nodeServer = &ssd.Node{
-			CrusoeClient:      newCrusoeClientWithViperConfig(),
-			CrusoeHTTPClient:  newCrusoeHTTPClientWithViperConfig(),
+			CrusoeClient:      newCrusoeClient(apiHTTPClient),
+			CrusoeHTTPClient:  apiHTTPClient,
 			Mounter:           mount.NewSafeFormatAndMount(mount.New(""), exec.New()),
 			Resizer:           mount.NewResizeFs(exec.New()),
 			CrusoeAPIEndpoint: viper.GetString(CrusoeAPIEndpointFlag),
@@ -107,8 +108,8 @@ func registerNode(grpcServer *grpc.Server, hostInstance *crusoeapi.InstanceV1Alp
 		}
 
 		nodeServer = &fs.Node{
-			CrusoeClient:      newCrusoeClientWithViperConfig(),
-			CrusoeHTTPClient:  newCrusoeHTTPClientWithViperConfig(),
+			CrusoeClient:      newCrusoeClient(apiHTTPClient),
+			CrusoeHTTPClient:  apiHTTPClient,
 			Mounter:           mount.NewSafeFormatAndMount(mount.New(""), exec.New()),
 			Resizer:           mount.NewResizeFs(exec.New()),
 			CrusoeAPIEndpoint: viper.GetString(CrusoeAPIEndpointFlag),
@@ -134,7 +135,8 @@ func registerNode(grpcServer *grpc.Server, hostInstance *crusoeapi.InstanceV1Alp
 	return nil
 }
 
-func registerServices(grpcServer *grpc.Server, hostInstance *crusoeapi.InstanceV1Alpha5) error {
+func registerServices(grpcServer *grpc.Server, hostInstance *crusoeapi.InstanceV1Alpha5, apiHTTPClient *http.Client,
+) error {
 	serveIdentity := false
 	serveController := false
 	serveNode := false
@@ -157,18 +159,25 @@ func registerServices(grpcServer *grpc.Server, hostInstance *crusoeapi.InstanceV
 	}
 
 	if serveController {
-		registerController(grpcServer, hostInstance)
+		registerController(grpcServer, hostInstance, apiHTTPClient)
 	}
 
 	if serveNode {
-		return registerNode(grpcServer, hostInstance)
+		return registerNode(grpcServer, hostInstance, apiHTTPClient)
 	}
 
 	return nil
 }
 
 func Serve(rootCtx context.Context, rootCtxCancel context.CancelFunc, interruptChan <-chan os.Signal) error {
-	hostInstance, err := getHostInstance(rootCtx)
+	// One HTTP client for every Crusoe API request of this process, so all of them share one
+	// service account token. It refuses to start without any credentials.
+	apiHTTPClient, err := newCrusoeAPIHTTPClientFromViper()
+	if err != nil {
+		return err
+	}
+
+	hostInstance, err := getHostInstance(rootCtx, apiHTTPClient)
 	if err != nil {
 		return fmt.Errorf("failed to get host instance: %w", err)
 	}
@@ -176,7 +185,7 @@ func Serve(rootCtx context.Context, rootCtxCancel context.CancelFunc, interruptC
 	klog.Infof("Crusoe host instance ID: %v", hostInstance.Id)
 
 	srv := grpc.NewServer(grpc.ConnectionTimeout(gracefulTimeoutDuration))
-	if err = registerServices(srv, hostInstance); err != nil {
+	if err = registerServices(srv, hostInstance, apiHTTPClient); err != nil {
 		return fmt.Errorf("failed to register services: %w", err)
 	}
 	listener, err := listen()

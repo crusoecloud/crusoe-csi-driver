@@ -191,7 +191,12 @@ func UnpackSwaggerErr(original error) error {
 		return original
 	}
 
-	var model crusoeapi.ErrorBody
+	// Only the message is read. A local type keeps this independent of the
+	// generated error model, whose name and code type changed in client-go v1
+	// (ErrorBody with a string code, then RpcStatus with an int32 code).
+	var model struct {
+		Message string `json:"message"`
+	}
 	err := json.Unmarshal(swagErr.Body(), &model)
 	if err != nil {
 		return original
