@@ -91,11 +91,12 @@ func TestNFSPublishContext(t *testing.T) {
 	}
 }
 
-// controllerAPIServer answers ListInstances with a VM that has attachedDiskIDs
-// and the attach call with a succeeded operation whose result is attachResult.
-// It counts attach calls.
+// controllerAPIServer answers ListInstances with a VM that has attachedDiskIDs,
+// the attach call with a succeeded operation whose result is attachResult, and
+// ListDisks with listDisksDisk (a JSON disk; an empty string fails the call).
+// It counts attach and ListDisks calls.
 func controllerAPIServer(
-	t *testing.T, attachedDiskIDs []string, attachResult string, attachHits *int32,
+	t *testing.T, attachedDiskIDs []string, attachResult, listDisksDisk string, attachHits, listDisksHits *int32,
 ) *httptest.Server {
 	t.Helper()
 
@@ -112,6 +113,18 @@ func controllerAPIServer(
 			body = map[string]interface{}{"operation": map[string]interface{}{
 				"operation_id": "op-1", "state": "SUCCEEDED", "result": result,
 			}}
+		case strings.HasSuffix(r.URL.Path, "/storage/disks"):
+			atomic.AddInt32(listDisksHits, 1)
+			if listDisksDisk == "" {
+				w.WriteHeader(http.StatusInternalServerError)
+
+				return
+			}
+			var disk interface{}
+			if err := json.Unmarshal([]byte(listDisksDisk), &disk); err != nil {
+				t.Errorf("bad test JSON: %v", err)
+			}
+			body = map[string]interface{}{"items": []interface{}{disk}}
 		case strings.HasSuffix(r.URL.Path, "/compute/vms/instances"):
 			disks := make([]map[string]string, 0, len(attachedDiskIDs))
 			for _, id := range attachedDiskIDs {
@@ -133,32 +146,88 @@ func controllerAPIServer(
 	return srv
 }
 
+// publishVolume calls ControllerPublishVolume for vol-1 on vm-1 against srv.
+func publishVolume(
+	t *testing.T, srv *httptest.Server, diskType common.DiskType,
+) *csi.ControllerPublishVolumeResponse {
+	t.Helper()
+
+	cfg := crusoeapi.NewConfiguration()
+	cfg.BasePath = srv.URL
+	cfg.HTTPClient = srv.Client()
+	controller := &DefaultController{
+		CrusoeClient: crusoeapi.NewAPIClient(cfg),
+		HostInstance: &crusoeapi.InstanceV1Alpha5{ProjectId: "proj-1"},
+		DiskType:     diskType,
+	}
+
+	resp, err := controller.ControllerPublishVolume(context.Background(), &csi.ControllerPublishVolumeRequest{
+		VolumeId: "vol-1",
+		NodeId:   "vm-1",
+		VolumeCapability: &csi.VolumeCapability{
+			AccessMode: &csi.VolumeCapability_AccessMode{
+				Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ControllerPublishVolume: %v", err)
+	}
+
+	return resp
+}
+
 func TestControllerPublishVolumePublishContext(t *testing.T) {
 	t.Parallel()
 
 	attachResult := `{"id":"vm-1","disks":[{"id":"vol-1","dns_name":"nfs.example.com",
 		"vips":["10.0.0.1","10.0.0.8"],"mount_spec":{"options":["vers=3","nconnect=8"]}}]}`
 
+	listDisksDisk := `{"id":"vol-1","dns_name":"nfs.example.com",
+		"vips":["10.0.0.1","10.0.0.8"],"mount_spec":{"options":["vers=3","nconnect=8"]}}`
+	nfsContext := map[string]string{
+		common.PublishContextNFSDNSNameKey:      "nfs.example.com",
+		common.PublishContextNFSVIPsKey:         "10.0.0.1,10.0.0.8",
+		common.PublishContextNFSMountOptionsKey: `["vers=3","nconnect=8"]`,
+	}
+
 	tests := []struct {
-		want            map[string]string
-		name            string
-		attachedDiskIDs []string
-		wantAttachHits  int32
+		want              map[string]string
+		name              string
+		listDisksDisk     string
+		diskType          common.DiskType
+		attachedDiskIDs   []string
+		wantAttachHits    int32
+		wantListDisksHits int32
 	}{
 		{
-			name: "attach returns the NFS mount data",
-			want: map[string]string{
-				common.PublishContextNFSDNSNameKey:      "nfs.example.com",
-				common.PublishContextNFSVIPsKey:         "10.0.0.1,10.0.0.8",
-				common.PublishContextNFSMountOptionsKey: `["vers=3","nconnect=8"]`,
-			},
+			name:           "attach returns the NFS mount data",
+			diskType:       common.DiskTypeFS,
+			listDisksDisk:  listDisksDisk,
+			want:           nfsContext,
 			wantAttachHits: 1,
 		},
 		{
-			name:            "already attached: no attach call, empty publish context",
+			name:              "already attached: no attach call, publish context from the disk",
+			diskType:          common.DiskTypeFS,
+			attachedDiskIDs:   []string{"vol-1"},
+			listDisksDisk:     listDisksDisk,
+			want:              nfsContext,
+			wantListDisksHits: 1,
+		},
+		{
+			name:              "already attached, disk read fails: empty publish context",
+			diskType:          common.DiskTypeFS,
+			attachedDiskIDs:   []string{"vol-1"},
+			want:              nil,
+			wantListDisksHits: 1,
+		},
+		{
+			name:            "already attached block disk: no disk read, empty publish context",
+			diskType:        common.DiskTypeSSD,
 			attachedDiskIDs: []string{"vol-1"},
+			listDisksDisk:   listDisksDisk,
 			want:            nil,
-			wantAttachHits:  0,
 		},
 	}
 
@@ -166,35 +235,18 @@ func TestControllerPublishVolumePublishContext(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			var attachHits int32
-			srv := controllerAPIServer(t, tt.attachedDiskIDs, attachResult, &attachHits)
-			cfg := crusoeapi.NewConfiguration()
-			cfg.BasePath = srv.URL
-			cfg.HTTPClient = srv.Client()
-			controller := &DefaultController{
-				CrusoeClient: crusoeapi.NewAPIClient(cfg),
-				HostInstance: &crusoeapi.InstanceV1Alpha5{ProjectId: "proj-1"},
-				DiskType:     common.DiskTypeFS,
-			}
+			var attachHits, listDisksHits int32
+			srv := controllerAPIServer(t, tt.attachedDiskIDs, attachResult, tt.listDisksDisk, &attachHits, &listDisksHits)
 
-			resp, err := controller.ControllerPublishVolume(context.Background(), &csi.ControllerPublishVolumeRequest{
-				VolumeId: "vol-1",
-				NodeId:   "vm-1",
-				VolumeCapability: &csi.VolumeCapability{
-					AccessMode: &csi.VolumeCapability_AccessMode{
-						Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER,
-					},
-				},
-			})
-			if err != nil {
-				t.Fatalf("ControllerPublishVolume: %v", err)
-			}
-			got := resp.GetPublishContext()
+			got := publishVolume(t, srv, tt.diskType).GetPublishContext()
 			if (len(got) != 0 || len(tt.want) != 0) && !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("publish context = %v, want %v", got, tt.want)
 			}
 			if n := atomic.LoadInt32(&attachHits); n != tt.wantAttachHits {
 				t.Errorf("attach calls = %d, want %d", n, tt.wantAttachHits)
+			}
+			if n := atomic.LoadInt32(&listDisksHits); n != tt.wantListDisksHits {
+				t.Errorf("ListDisks calls = %d, want %d", n, tt.wantListDisksHits)
 			}
 		})
 	}
