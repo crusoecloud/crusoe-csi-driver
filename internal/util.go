@@ -127,6 +127,15 @@ func listen() (net.Listener, error) {
 	return listener, nil
 }
 
+// shutdownMetrics releases the metrics port before the process exits, so the pod that replaces this
+// one during a rolling update binds it immediately instead of waiting for the retry.
+func shutdownMetrics() {
+	ctx, cancel := context.WithTimeout(context.Background(), gracefulTimeoutDuration)
+	defer cancel()
+
+	crusoe.ShutdownMetrics(ctx)
+}
+
 func gracefulStopWithTimeout(grpcServer *grpc.Server, timeout time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()

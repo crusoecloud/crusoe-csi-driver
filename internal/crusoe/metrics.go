@@ -1,11 +1,15 @@
 package crusoe
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -35,12 +39,6 @@ const (
 //
 //nolint:gochecknoglobals // a registry is process-wide state by nature
 var metricsRegistry = prometheus.NewRegistry()
-
-// MetricsRegistry is the registry the endpoint serves. A package that exports metrics registers its
-// collectors into it, normally from an init.
-func MetricsRegistry() *prometheus.Registry {
-	return metricsRegistry
-}
 
 // buildInfo identifies the running driver. It is the one collector the endpoint owns itself, so the
 // endpoint and the scrape can be verified before any feature metric exists: if
@@ -76,8 +74,56 @@ func RegisterCollectors(collectors ...prometheus.Collector) error {
 	return nil
 }
 
-// ServeMetrics starts the metrics endpoint on 0.0.0.0:port. A port of zero is a no-op, which only
-// exists so a caller that has not decided a port yet does not bind anything.
+// metricsBindAllInterfaces is the default bind address.
+const metricsBindAllInterfaces = "0.0.0.0"
+
+// metricsServer is the endpoint currently serving, so a shutdown can close it and release the port.
+//
+//nolint:gochecknoglobals // one endpoint per process
+var (
+	metricsServerMu sync.Mutex
+	metricsServer   *http.Server
+)
+
+// setMetricsServer records the serving endpoint, or clears it with nil.
+func setMetricsServer(server *http.Server) {
+	metricsServerMu.Lock()
+	metricsServer = server
+	metricsServerMu.Unlock()
+}
+
+// ShutdownMetrics stops the endpoint and releases its port, so the pod that replaces this one during
+// a rolling update can bind immediately instead of waiting for the process to exit.
+func ShutdownMetrics(ctx context.Context) {
+	metricsServerMu.Lock()
+	server := metricsServer
+	metricsServerMu.Unlock()
+
+	if server == nil {
+		return
+	}
+
+	if err := server.Shutdown(ctx); err != nil {
+		klog.Warningf("metrics endpoint did not shut down cleanly: %v", err)
+	}
+}
+
+// metricsAddressEnvKey is the interface the endpoint binds. The default is every interface, which
+// on the node plugins means the node's own, because the driver enters the host network namespace to
+// mount. A deployment can narrow that to one address.
+const metricsAddressEnvKey = "CRUSOE_METRICS_ADDRESS"
+
+// metricsAddress returns the interface to bind, or the default when none is set.
+func metricsAddress() string {
+	if addr := strings.TrimSpace(os.Getenv(metricsAddressEnvKey)); addr != "" {
+		return addr
+	}
+
+	return metricsBindAllInterfaces
+}
+
+// ServeMetrics starts the metrics endpoint on the configured address and port. A port of zero is a
+// no-op, which only exists so a caller that has not decided a port yet does not bind anything.
 //
 // The bind address is not configurable on purpose: the endpoint exists to be scraped by an agent
 // that reaches the pod, so it has to listen on every interface. The sidecars in the same pod bind
@@ -92,7 +138,7 @@ func ServeMetrics(port int) {
 		return
 	}
 
-	go serveMetrics(net.JoinHostPort("0.0.0.0", strconv.Itoa(port)), metricsBindRetryDelay, metricsBindAttempts)
+	go serveMetrics(net.JoinHostPort(metricsAddress(), strconv.Itoa(port)), metricsBindRetryDelay, metricsBindAttempts)
 }
 
 // serveMetrics binds addr and serves until the process exits, retrying a failed bind up to
@@ -124,10 +170,12 @@ func serveMetrics(addr string, retryDelay time.Duration, attempts int) {
 			Handler:           mux,
 			ReadHeaderTimeout: metricsReadHeaderTimeout,
 		}
+		setMetricsServer(server)
 
 		if serveErr := server.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			klog.Errorf("metrics endpoint stopped: %v", serveErr)
 		}
+		setMetricsServer(nil)
 
 		return
 	}

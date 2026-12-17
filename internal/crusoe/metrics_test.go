@@ -47,8 +47,20 @@ func gather(t *testing.T) string {
 func TestMetricsHandlerServesRegisteredCollectors(t *testing.T) {
 	t.Parallel()
 
-	if got := gather(t); !strings.Contains(got, "crusoe_csi_driver_build_info") {
-		t.Errorf("exposition is missing the driver's own build_info:\n%s", got)
+	got0 := gather(t)
+	if !strings.Contains(got0, "crusoe_csi_driver_build_info") {
+		t.Errorf("exposition is missing the driver's own build_info:\n%s", got0)
+	}
+
+	// The value matters as much as the series. A build_info of 0 is present and meaningless, which
+	// is the failure mode that makes a cluster look instrumented while telling you nothing.
+	if !strings.Contains(got0, "crusoe_csi_driver_build_info{version=") {
+		t.Errorf("build_info has no version label:\n%s", got0)
+	}
+	for _, line := range strings.Split(got0, "\n") {
+		if strings.HasPrefix(line, "crusoe_csi_driver_build_info{") && !strings.HasSuffix(line, " 1") {
+			t.Errorf("build_info does not read 1: %q", line)
+		}
 	}
 
 	// A unique name, because the registry is process-wide: a fixed name would make a second run in
@@ -186,4 +198,24 @@ func TestServeMetricsRetriesUntilThePortIsFree(t *testing.T) {
 	}
 
 	t.Fatalf("the endpoint never came up after %s was released", url)
+}
+
+// The endpoint binds every interface by default, which on the node plugins means the node's own
+// because the driver enters the host network namespace. A deployment can narrow it.
+func TestMetricsAddress(t *testing.T) {
+	if got := metricsAddress(); got != metricsBindAllInterfaces {
+		t.Errorf("default address = %q, want %q", got, metricsBindAllInterfaces)
+	}
+
+	t.Setenv(metricsAddressEnvKey, " 172.27.74.241 ")
+
+	if got := metricsAddress(); got != "172.27.74.241" {
+		t.Errorf("address = %q, want the trimmed override", got)
+	}
+
+	t.Setenv(metricsAddressEnvKey, "   ")
+
+	if got := metricsAddress(); got != metricsBindAllInterfaces {
+		t.Errorf("blank override = %q, want the default", got)
+	}
 }

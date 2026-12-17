@@ -226,6 +226,7 @@ func Serve(rootCtx context.Context, rootCtxCancel context.CancelFunc, interruptC
 	case <-interruptChan:
 		klog.Infof("Received interrupt signal, shutting down")
 		rootCtxCancel()
+		shutdownMetrics()
 	case gRPCErr := <-gRPCErrChan:
 		rootCtxCancel()
 		if gRPCErr != nil {
@@ -248,6 +249,7 @@ func Serve(rootCtx context.Context, rootCtxCancel context.CancelFunc, interruptC
 
 	// Normal termination flow
 	klog.Infof("Gracefully stopping driver %s version %s", common.PluginName, common.PluginVersion)
+	shutdownMetrics()
 	gracefulStopWithTimeout(srv, gracefulTimeoutDuration)
 	klog.Infof("Stopped driver %s version %s", common.PluginName, common.PluginVersion)
 
