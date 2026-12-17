@@ -521,6 +521,7 @@ func TestServiceAccountRefusedConfig(t *testing.T) {
 		{ErrNoClientSecret, "no client secret", ServiceAccountCredentials{ClientID: "cid"}},
 		{
 			ErrPartialEndpoints, "token URL only",
+			//nolint:gosec // test fixture credentials, not real
 			ServiceAccountCredentials{ClientID: "cid", ClientSecret: "s", TokenURL: "https://a/token"},
 		},
 		{
@@ -536,6 +537,7 @@ func TestServiceAccountRefusedConfig(t *testing.T) {
 	}
 
 	_, err := NewServiceAccountHTTPClient(
+		//nolint:gosec // test fixture credentials, not real
 		ServiceAccountCredentials{ClientID: "cid", ClientSecret: "s", TokenURL: "http://a/token", Audience: "aud"},
 		testAccessKey, testSecretKey, AuthHooks{})
 	if err == nil || !strings.Contains(err.Error(), "https") {

@@ -96,6 +96,7 @@ func TestNewCrusoeAPIHTTPClient(t *testing.T) {
 		},
 		{
 			"token URL without https: refused, HMAC only",
+			//nolint:gosec // test fixture credentials, not real
 			crusoe.ServiceAccountCredentials{
 				ClientID: "cid", ClientSecret: "s", TokenURL: "http://127.0.0.1:1/token", Audience: "aud",
 			},
@@ -198,6 +199,7 @@ func TestServiceAccountCredentialsFromEnv(t *testing.T) {
 	t.Setenv("CRUSOE_TOKEN_URL", "https://auth.dev.example/oauth2/token\n")
 	t.Setenv("CRUSOE_AUDIENCE", "https://api.dev.example")
 
+	//nolint:gosec // test fixture credentials, not real
 	want := crusoe.ServiceAccountCredentials{
 		ClientID:     "cid",
 		ClientSecret: "csecret",

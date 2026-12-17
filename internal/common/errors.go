@@ -9,3 +9,8 @@ var (
 	ErrNoSizeRequested          = errors.New("no disk size requested")
 	ErrOperationInProgress      = errors.New("still in progress")
 )
+
+// RemoteError is an error message reported by the Crusoe API, returned verbatim.
+type RemoteError string
+
+func (e RemoteError) Error() string { return string(e) }

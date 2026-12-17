@@ -118,7 +118,7 @@ func listen() (net.Listener, error) {
 			}
 		}
 	}
-	listener, listenErr := net.Listen(ep.Scheme, ep.Path)
+	listener, listenErr := net.Listen(ep.Scheme, ep.Path) //nolint:noctx // gRPC socket listener has no request context
 	if listenErr != nil {
 		return nil, fmt.Errorf("failed to start listener on provided socket url: %w", listenErr)
 	}
