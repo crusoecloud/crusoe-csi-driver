@@ -53,7 +53,9 @@ const (
 func (d *Node) ResolveNFSTargetForTest(
 	ctx context.Context, volumeID string, nfsEnabled bool, mountInfo *common.NFSMountInfo,
 ) (host, remotePorts string) {
-	return d.resolveNFSTarget(ctx, volumeID, nfsEnabled, mountInfo)
+	host, remotePorts, _ = d.resolveNFSTarget(ctx, volumeID, nfsEnabled, mountInfo)
+
+	return host, remotePorts
 }
 
 // SetNowForTest replaces the node's clock, for tests of the failed publish

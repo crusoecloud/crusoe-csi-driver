@@ -182,6 +182,12 @@ func GetAsyncOperationResult[T any](ctx context.Context, op *crusoeapi.Operation
 	return &result, completedOp, nil
 }
 
+// apiErrorBody is the part of an API error response that UnpackSwaggerErr
+// reads. client-go v1.0.x no longer generates an ErrorBody model.
+type apiErrorBody struct {
+	Message string `json:"message,omitempty"`
+}
+
 // UnpackSwaggerErr takes a swagger error and safely attempts to extract the
 // additional information which is present in the response. The error
 // is returned unchanged if it cannot be unpacked.
@@ -191,7 +197,7 @@ func UnpackSwaggerErr(original error) error {
 		return original
 	}
 
-	var model crusoeapi.ErrorBody
+	var model apiErrorBody
 	err := json.Unmarshal(swagErr.Body(), &model)
 	if err != nil {
 		return original

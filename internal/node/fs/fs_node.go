@@ -154,13 +154,18 @@ func (d *Node) NodePublishVolume(ctx context.Context, request *csi.NodePublishVo
 	}
 
 	var mountInfo *common.NFSMountInfo
+	remembered := false
 	if nfsEnabled {
-		mountInfo = d.getPublishContextMountInfo(request)
+		mountInfo, remembered = d.getPublishContextMountInfo(request)
 	}
 
-	first := d.planNFSMount(ctx, request.GetVolumeId(), nfsEnabled, mountInfo)
+	// A mount whose NFS data failed on this node recently uses the defaults, as
+	// the retry that worked did, rather than the disk's own options.
+	first := d.planNFSMount(ctx, request.GetVolumeId(), nfsEnabled, mountInfo, !remembered)
 	err = first.publish(d, request, mountOpts, nfsEnabled)
-	if mountInfo != nil && errors.Is(err, node.ErrFailedMount) {
+	// Retry when the first try used NFS data that the defaults can replace: an
+	// address or options from the publish context, or options from the API.
+	if (mountInfo != nil || first.options != nil) && errors.Is(err, node.ErrFailedMount) {
 		err = d.retryPublishWithoutPublishContext(ctx, request, mountOpts, first, err)
 	}
 	if err != nil {
@@ -199,16 +204,24 @@ func (d *Node) NodePublishVolume(ctx context.Context, request *csi.NodePublishVo
 // skips the disk lookup and both flag fetches.
 func (d *Node) resolveNFSTarget(
 	ctx context.Context, volumeID string, nfsEnabled bool, mountInfo *common.NFSMountInfo,
-) (nfsHost, nfsRemotePorts string) {
+) (nfsHost, nfsRemotePorts string, disk *crusoeapi.DiskV1Alpha5) {
 	if d.NFSOverrideHost != "" {
 		klog.Infof("Using NFS target override for volume %s: host=%s remoteports=%s",
 			volumeID, d.NFSOverrideHost, d.NFSOverridePorts)
 
-		return d.NFSOverrideHost, d.NFSOverridePorts
+		return d.NFSOverrideHost, d.NFSOverridePorts, nil
 	}
 
-	disk := d.getDiskForNFSTarget(ctx, volumeID, nfsEnabled, mountInfo)
+	disk = d.getDiskForNFSTarget(ctx, volumeID, nfsEnabled, mountInfo)
+	nfsHost, nfsRemotePorts = d.resolveNFSTargetForDisk(ctx, volumeID, disk)
 
+	return nfsHost, nfsRemotePorts, disk
+}
+
+// resolveNFSTargetForDisk is resolveNFSTarget after the disk has been read.
+func (d *Node) resolveNFSTargetForDisk(
+	ctx context.Context, volumeID string, disk *crusoeapi.DiskV1Alpha5,
+) (nfsHost, nfsRemotePorts string) {
 	if !d.userspaceDNSResolutionEnabled(ctx) {
 		return d.legacyResolveNFSTarget(ctx, disk)
 	}
@@ -256,21 +269,22 @@ type nfsMount struct {
 }
 
 // planNFSMount resolves the NFS target and mount options for a volume. A nil
-// mountInfo means the disk is read from the API and the defaults are used.
+// mountInfo means the disk is read from the API. The options come from the
+// publish context when it has any; otherwise, when diskOptions is set, from the
+// disk read from the API (its mount_spec), in the same ListDisks call as the
+// address. Options that are missing or invalid mean the defaults. The retry
+// passes diskOptions false, so it always uses the defaults.
 func (d *Node) planNFSMount(
-	ctx context.Context, volumeID string, nfsEnabled bool, mountInfo *common.NFSMountInfo,
+	ctx context.Context, volumeID string, nfsEnabled bool, mountInfo *common.NFSMountInfo, diskOptions bool,
 ) nfsMount {
-	host, remotePorts := d.resolveNFSTarget(ctx, volumeID, nfsEnabled, mountInfo)
+	host, remotePorts, disk := d.resolveNFSTarget(ctx, volumeID, nfsEnabled, mountInfo)
 
-	// TODO(CRUSOE-65597): consume the mount options from the ListDisks API too.
-	// Once client-go!272 (DiskV1Alpha5.MountSpec) is released and bumped, a mount
-	// with no publish context data should take the options from the same
-	// ListDisks response as the address. The retry in
-	// retryPublishWithoutPublishContext also plans with a nil mountInfo and must
-	// keep using the defaults. Its gate in NodePublishVolume (mountInfo != nil)
-	// must then also cover a first try that used the API's options, so a bad
-	// option set from ListDisks still falls back to the defaults.
-	return nfsMount{host: host, remotePorts: remotePorts, options: getValidMountOptions(volumeID, mountInfo)}
+	options := getValidMountOptions(volumeID, mountInfo)
+	if diskOptions && (mountInfo == nil || mountInfo.MountOptions == nil) {
+		options = getValidDiskMountOptions(volumeID, disk)
+	}
+
+	return nfsMount{host: host, remotePorts: remotePorts, options: options}
 }
 
 func (m nfsMount) publish(d *Node, request *csi.NodePublishVolumeRequest, mountOpts []string, nfsEnabled bool) error {
@@ -292,15 +306,16 @@ func (m nfsMount) sameAs(other nfsMount) bool {
 		slices.Equal(effective(m.options), effective(other.options))
 }
 
-// retryPublishWithoutPublishContext retries a mount that failed with the NFS
-// data from the publish context, the way the driver mounted before that data
-// existed: the disk's current dns_name/vips from the API and the default mount
-// options. That recovers from a bad option set and from an address that
-// changed after attach, neither of which can be fixed in the publish context,
-// since it is written once at attach. If the retry would be the same mount as
-// the first try (the context already matched the disk and the defaults, as
-// during a storage outage), it is skipped. If the retry works, mounts of the
-// volume on this node skip that publish context for failedPublishContextTTL.
+// retryPublishWithoutPublishContext retries a mount that failed with NFS data
+// from the publish context or with the disk's own mount options, the way the
+// driver mounted before that data existed: the disk's current dns_name/vips
+// from the API and the default mount options. That recovers from a bad option
+// set and from an address that changed after attach, neither of which can be
+// fixed in the publish context, since it is written once at attach. If the
+// retry would be the same mount as the first try (the data already matched the
+// disk and the defaults, as during a storage outage), it is skipped. If the
+// retry works, mounts of the volume on this node use the disk's address and the
+// defaults for failedPublishContextTTL.
 func (d *Node) retryPublishWithoutPublishContext(ctx context.Context, request *csi.NodePublishVolumeRequest,
 	mountOpts []string, first nfsMount, firstErr error,
 ) error {
@@ -309,16 +324,16 @@ func (d *Node) retryPublishWithoutPublishContext(ctx context.Context, request *c
 	retryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), publishRetryTimeout)
 	defer cancel()
 
-	retry := d.planNFSMount(retryCtx, volumeID, true, nil)
+	retry := d.planNFSMount(retryCtx, volumeID, true, nil, false)
 	if retry.sameAs(first) {
 		klog.Warningf("%s: mounting volume %s failed; not retrying, since the disk's address and the default "+
-			"options match the publish context: %s", publishContextFallbackLog, volumeID, firstErr)
+			"options match the first try: %s", publishContextFallbackLog, volumeID, firstErr)
 
 		return firstErr
 	}
 
-	klog.Warningf("%s: mounting volume %s with the publish context NFS data failed (host=%s remoteports=%s "+
-		"options=%v), retrying with the disk read from the API and default options (host=%s remoteports=%s): %s",
+	klog.Warningf("%s: mounting volume %s failed (host=%s remoteports=%s options=%v), retrying with the "+
+		"disk read from the API and default options (host=%s remoteports=%s): %s",
 		publishContextFallbackLog, volumeID, first.host, first.remotePorts, first.options,
 		retry.host, retry.remotePorts, firstErr)
 
@@ -327,33 +342,39 @@ func (d *Node) retryPublishWithoutPublishContext(ctx context.Context, request *c
 	}
 
 	d.failedPublishContexts.Store(publishContextKey(request), d.clock()())
-	klog.Warningf("%s: mounted volume %s without the publish context NFS data; mounts of it on this node "+
-		"will read the disk for the next %s", publishContextFallbackLog, volumeID, failedPublishContextTTL)
+	klog.Warningf("%s: mounted volume %s with the disk's address and the default options; mounts of it on "+
+		"this node will do the same for the next %s", publishContextFallbackLog, volumeID, failedPublishContextTTL)
 
 	return nil
 }
 
 // getPublishContextMountInfo returns the NFS mount data from the publish
-// context, or nil when there is none or when this same data failed to mount on
-// this node within failedPublishContextTTL. Unlike parsePublishContextMountInfo,
-// it skips data remembered as failed.
-func (d *Node) getPublishContextMountInfo(request *csi.NodePublishVolumeRequest) *common.NFSMountInfo {
+// context, or nil when there is none. remembered is true when this volume's
+// NFS data (the publish context's, or the disk's own options when the context
+// has none) failed to mount on this node within failedPublishContextTTL; the
+// data is then skipped (nil) and the mount uses the disk's address and the
+// defaults. Unlike parsePublishContextMountInfo, it skips data remembered as
+// failed.
+func (d *Node) getPublishContextMountInfo(
+	request *csi.NodePublishVolumeRequest,
+) (info *common.NFSMountInfo, remembered bool) {
 	key := publishContextKey(request)
 	if stored, failed := d.failedPublishContexts.Load(key); failed {
 		failedAt, ok := stored.(time.Time)
 		if ok && d.clock()().Sub(failedAt) < failedPublishContextTTL {
-			klog.Infof("%s: the publish context NFS data of volume %s failed to mount on this node at %s, "+
-				"reading the disk", publishContextFallbackLog, request.GetVolumeId(), failedAt.Format(time.RFC3339))
+			klog.Infof("%s: the NFS mount data of volume %s failed to mount on this node at %s, using the "+
+				"disk's address and the default options", publishContextFallbackLog, request.GetVolumeId(),
+				failedAt.Format(time.RFC3339))
 
-			return nil
+			return nil, true
 		}
 
 		d.failedPublishContexts.Delete(key)
-		klog.Infof("%s: trying the publish context NFS data of volume %s again, %s after it failed",
+		klog.Infof("%s: trying the NFS mount data of volume %s again, %s after it failed",
 			publishContextFallbackLog, request.GetVolumeId(), failedPublishContextTTL)
 	}
 
-	return parsePublishContextMountInfo(request)
+	return parsePublishContextMountInfo(request), false
 }
 
 func (d *Node) clock() func() time.Time {
@@ -406,14 +427,29 @@ func getValidMountOptions(volumeID string, mountInfo *common.NFSMountInfo) []str
 		return nil
 	}
 
-	if err := validateNFSMountOptions(mountInfo.MountOptions); err != nil {
-		klog.Warningf("ignoring mount options %v for volume %s, using defaults: %s",
-			mountInfo.MountOptions, volumeID, err)
+	return validOrNil(volumeID, "publish context", mountInfo.MountOptions)
+}
+
+// getValidDiskMountOptions returns the mount options of a disk read from the
+// API (its mount_spec) when they are valid, or nil so the driver uses its
+// defaults. A disk built from the publish context has no mount_spec.
+func getValidDiskMountOptions(volumeID string, disk *crusoeapi.DiskV1Alpha5) []string {
+	if disk == nil || disk.MountSpec == nil || disk.MountSpec.Options == nil {
+		return nil
+	}
+
+	return validOrNil(volumeID, "disk", disk.MountSpec.Options)
+}
+
+func validOrNil(volumeID, source string, options []string) []string {
+	if err := validateNFSMountOptions(options); err != nil {
+		klog.Warningf("ignoring %s mount options %v for volume %s, using defaults: %s",
+			source, options, volumeID, err)
 
 		return nil
 	}
 
-	return mountInfo.MountOptions
+	return options
 }
 
 // getDiskForNFSTarget returns the disk data NFS target resolution reads: from the

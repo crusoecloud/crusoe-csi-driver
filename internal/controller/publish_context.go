@@ -9,27 +9,6 @@ import (
 	"github.com/crusoecloud/crusoe-csi-driver/internal/common"
 )
 
-// attachResultInstance is the part of an attach operation's result (the VM)
-// that the controller reads. It is decoded into local types because the
-// operation result is untyped in client-go, and client-go's AttachedDiskV1Alpha5
-// does not have mount_spec yet.
-type attachResultInstance struct {
-	Disks []attachResultDisk `json:"disks"`
-}
-
-// attachResultDisk carries the fields the API sets only on shared-volume disks
-// in an attach operation's result.
-type attachResultDisk struct {
-	MountSpec *attachResultMountSpec `json:"mount_spec"` //nolint:tagliatelle // API field name
-	ID        string                 `json:"id"`
-	DNSName   string                 `json:"dns_name"` //nolint:tagliatelle // API field name
-	VIPs      []string               `json:"vips"`
-}
-
-type attachResultMountSpec struct {
-	Options []string `json:"options"`
-}
-
 // nfsPublishContext builds the publish context for volumeID from a completed
 // attach operation's result. It returns nil when the result cannot be read, does not
 // list the disk, or the disk has none of the fields (a block disk, or a shared
@@ -50,7 +29,8 @@ func nfsPublishContext(op *crusoeapi.Operation, volumeID string) map[string]stri
 		return nil
 	}
 
-	var instance attachResultInstance
+	// The operation result is untyped in client-go; it holds the VM.
+	var instance crusoeapi.InstanceV1Alpha5
 	if err = json.Unmarshal(encoded, &instance); err != nil {
 		klog.Warningf("failed to decode attach result for volume %s, publishing without NFS mount info: %s",
 			volumeID, err)
@@ -60,11 +40,11 @@ func nfsPublishContext(op *crusoeapi.Operation, volumeID string) map[string]stri
 
 	for i := range instance.Disks {
 		disk := &instance.Disks[i]
-		if disk.ID != volumeID {
+		if disk.Id != volumeID {
 			continue
 		}
 
-		info := common.NFSMountInfo{DNSName: disk.DNSName, VIPs: disk.VIPs}
+		info := common.NFSMountInfo{DNSName: disk.DnsName, VIPs: disk.Vips}
 		if disk.MountSpec != nil {
 			info.MountOptions = disk.MountSpec.Options
 		}

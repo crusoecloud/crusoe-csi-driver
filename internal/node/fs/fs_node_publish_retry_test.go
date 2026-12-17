@@ -46,13 +46,28 @@ func (m *retryMounter) Mount(source, target, fstype string, options []string) er
 func publishAPIServer(t *testing.T, diskVIPs []string, listDisksHits *int32) *httptest.Server {
 	t.Helper()
 
+	return publishAPIServerWithOptions(t, diskVIPs, nil, listDisksHits)
+}
+
+// publishAPIServerWithOptions is publishAPIServer with the disk's mount_spec
+// options (none when diskOptions is nil).
+func publishAPIServerWithOptions(
+	t *testing.T, diskVIPs, diskOptions []string, listDisksHits *int32,
+) *httptest.Server {
+	t.Helper()
+
+	disk := crusoeapi.DiskV1Alpha5{Id: "vol-1", Vips: diskVIPs}
+	if diskOptions != nil {
+		disk.MountSpec = &crusoeapi.MountSpecV1Alpha5{Options: diskOptions}
+	}
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		var body interface{}
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/storage/disks"):
 			atomic.AddInt32(listDisksHits, 1)
-			body = map[string][]crusoeapi.DiskV1Alpha5{"items": {{Id: "vol-1", Vips: diskVIPs}}}
+			body = map[string][]crusoeapi.DiskV1Alpha5{"items": {disk}}
 		case strings.HasSuffix(r.URL.Path, "is-using-nfs"):
 			body = map[string]bool{"enabled": true}
 		default:
