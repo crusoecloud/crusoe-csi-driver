@@ -26,6 +26,9 @@ const (
 	// metricsBindRetryDelay is how long to wait before retrying a bind that failed.
 	metricsBindRetryDelay = 15 * time.Second
 
+	// metricsBindAllInterfaces is the default bind address.
+	metricsBindAllInterfaces = "0.0.0.0"
+
 	// metricsBindAttempts bounds the retries. The overlap it exists for lasts seconds; anything
 	// still holding the port after this long is a permanent conflict on the node, and retrying
 	// forever would warn every 15 seconds for the life of the pod.
@@ -73,9 +76,6 @@ func RegisterCollectors(collectors ...prometheus.Collector) error {
 
 	return nil
 }
-
-// metricsBindAllInterfaces is the default bind address.
-const metricsBindAllInterfaces = "0.0.0.0"
 
 // metricsServer is the endpoint currently serving, so a shutdown can close it and release the port.
 //
@@ -125,9 +125,9 @@ func metricsAddress() string {
 // ServeMetrics starts the metrics endpoint on the configured address and port. A port of zero is a
 // no-op, which only exists so a caller that has not decided a port yet does not bind anything.
 //
-// The bind address is not configurable on purpose: the endpoint exists to be scraped by an agent
-// that reaches the pod, so it has to listen on every interface. The sidecars in the same pod bind
-// loopback instead because nothing outside the pod needs them.
+// The address comes from CRUSOE_METRICS_ADDRESS, which the node pods set to the node's own address:
+// the driver runs in the host network namespace there, so every interface would mean every
+// interface on the node.
 //
 // It returns immediately. The bind is retried in the background, because a rolling update briefly
 // runs the old and new node pod at once and both want the same host port: a single attempt would
