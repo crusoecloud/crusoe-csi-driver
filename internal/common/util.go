@@ -63,8 +63,7 @@ func OpResultToError(res interface{}) (expectedErr, unexpectedErr error) {
 		return nil, fmt.Errorf("op result type not error as expected: %w", err)
 	}
 
-	//nolint:goerr113 // error is intentionally dynamic
-	return fmt.Errorf("%s", resultError.Message), nil
+	return RemoteError(resultError.Message), nil
 }
 
 type getOperationFunc func(ctx context.Context, projectID string, operationID string) (
@@ -191,7 +190,12 @@ func UnpackSwaggerErr(original error) error {
 		return original
 	}
 
-	var model crusoeapi.ErrorBody
+	// Only the message is read. A local type keeps this independent of the
+	// generated error model, whose name and code type changed in client-go v1
+	// (ErrorBody with a string code, then RpcStatus with an int32 code).
+	var model struct {
+		Message string `json:"message"`
+	}
 	err := json.Unmarshal(swagErr.Body(), &model)
 	if err != nil {
 		return original
@@ -201,12 +205,10 @@ func UnpackSwaggerErr(original error) error {
 	// in those cases, we extract the description and return it
 	components := strings.Split(model.Message, " desc = ")
 	if len(components) == numExpectedComponents {
-		//nolint:goerr113 // error is intentionally dynamic
-		return fmt.Errorf("%s", components[1])
+		return RemoteError(components[1])
 	}
 
-	//nolint:goerr113 // error is intentionally dynamic
-	return fmt.Errorf("%s", model.Message)
+	return RemoteError(model.Message)
 }
 
 func RequestSizeToBytes(capacityRange *csi.CapacityRange) (int64, error) {

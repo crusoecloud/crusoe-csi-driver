@@ -44,11 +44,10 @@ var (
 )
 
 //nolint:cyclop // function is already fairly clean
-func getHostInstance(ctx context.Context) (*crusoeapi.InstanceV1Alpha5, error) {
+func getHostInstance(ctx context.Context, apiHTTPClient *http.Client) (*crusoeapi.InstanceV1Alpha5, error) {
 	crusoeClient := crusoe.NewCrusoeClient(
 		viper.GetString(CrusoeAPIEndpointFlag),
-		viper.GetString(CrusoeAccessKeyFlag),
-		viper.GetString(CrusoeSecretKeyFlag),
+		apiHTTPClient,
 		fmt.Sprintf("%s/%s", common.PluginName, common.PluginVersion),
 	)
 
@@ -119,7 +118,7 @@ func listen() (net.Listener, error) {
 			}
 		}
 	}
-	listener, listenErr := net.Listen(ep.Scheme, ep.Path)
+	listener, listenErr := net.Listen(ep.Scheme, ep.Path) //nolint:noctx // gRPC socket listener has no request context
 	if listenErr != nil {
 		return nil, fmt.Errorf("failed to start listener on provided socket url: %w", listenErr)
 	}
@@ -155,15 +154,10 @@ func gracefulStopWithTimeout(grpcServer *grpc.Server, timeout time.Duration) {
 	}
 }
 
-func newCrusoeClientWithViperConfig() *crusoeapi.APIClient {
+func newCrusoeClient(apiHTTPClient *http.Client) *crusoeapi.APIClient {
 	return crusoe.NewCrusoeClient(
 		viper.GetString(CrusoeAPIEndpointFlag),
-		viper.GetString(CrusoeAccessKeyFlag),
-		viper.GetString(CrusoeSecretKeyFlag),
+		apiHTTPClient,
 		common.GetUserAgent(),
 	)
-}
-
-func newCrusoeHTTPClientWithViperConfig() *http.Client {
-	return crusoe.NewCrusoeHTTPClient(viper.GetString(CrusoeAccessKeyFlag), viper.GetString(CrusoeSecretKeyFlag))
 }

@@ -40,6 +40,14 @@ func setFlags() {
 	rootCmd.Flags().String(internal.CrusoeAPIEndpointFlag, internal.CrusoeAPIEndpointDefault, "Crusoe API endpoint")
 	rootCmd.Flags().String(internal.CrusoeAccessKeyFlag, "", "Crusoe Access Key")
 	rootCmd.Flags().String(internal.CrusoeSecretKeyFlag, "", "Crusoe Secret Key")
+	rootCmd.Flags().String(internal.CrusoeClientIDFlag, "",
+		"Crusoe IAM service account client ID. When set, requests use the service account token "+
+			"first and the access and secret keys as a fallback")
+	rootCmd.Flags().String(internal.CrusoeClientSecretFlag, "", "Crusoe IAM service account client secret")
+	rootCmd.Flags().String(internal.CrusoeTokenURLFlag, "",
+		"Crusoe IAM token URL. Empty uses the production URL. Set together with the audience")
+	rootCmd.Flags().String(internal.CrusoeAudienceFlag, "",
+		"Crusoe IAM token audience. Empty uses the production audience. Set together with the token URL")
 	rootCmd.Flags().String(internal.CrusoeProjectIDFlag, "", "Cluster Project ID")
 	rootCmd.Flags().Var(
 		enumflag.New(&internal.SelectedCSIDriverType,
