@@ -2,7 +2,7 @@
 go = "1.26.10"
 golangci-lint = "2.15.0"
 gotestsum = "1.13.0"
-"go:github.com/boumenot/gocover-cobertura" = "1.4.0"
+"go:github.com/boumenot/gocover-cobertura" = "v1.6.0"
 
 [settings]
 experimental = true
